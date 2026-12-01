@@ -1,0 +1,63 @@
+# US domestic flights (BTS Reporting Carrier On-Time Performance): learning curves from 10k rows
+# to TabPFN-4's maximum context of 10M rows, for arrival delay (regression) and cancellation
+# (rare event: 1.4 % of the train pool, 1.5 % of the test month).
+name: flights
+
+dataset:
+  source: bts
+  # The 18 months right before the test month: every season, including the previous holiday
+  # season (December 2024). They hold 10,648,189 flights, so the pool reaches 10M with room
+  # to spare; 17 months (from 2024-07) hold 10,037,057, barely above 10M.
+  train_months: {start: "2024-06", end: "2025-11"}
+  # Holiday-season test: December 2025 (582,304 flights, 1.55 % cancelled, with peaks of
+  # 3-6 % a day on Dec 26-29). Strictly after the train months: no time leakage.
+  test_months: {start: "2025-12", end: "2025-12"}
+  # Uniform sample of December, the same for every model and size: ~1,500 cancelled flights,
+  # enough for stable PR-AUC, while 100k predictions per run stay cheap.
+  test_rows: 100000
+  # Exactly TabPFN-4's maximum context. Size `full` (the whole pool) then fits tabpfn4.max_n
+  # below; uncapped, `full` (10.65M) would exceed it and the runner would drop TabPFN-4's
+  # largest run. The cap is a uniform sample, so it drops 6 % of flights evenly over the
+  # months; schedule congestion features are still counted on all flights. For arr_delay the
+  # task pool is 9.83M: cancelled and diverted flights have no arrival delay.
+  max_train_pool_rows: 10000000
+  sample_seed: 0
+
+tasks:
+  - {name: arr_delay, type: regression, target: arr_delay_min}
+  - {name: cancelled, type: classification, target: cancelled}
+
+experiment:
+  # Nested uniform samples (each smaller sample is a subset of the larger one). Five seeds
+  # where runs are cheap, fewer where a single fit takes minutes to hours.
+  sizes:
+    10000: 5
+    30000: 5
+    100000: 5
+    300000: 3
+    1000000: 2
+    3000000: 1
+    full: 1
+  strategies: [uniform]
+  models:
+    prior: {}       # training mean / prevalence: the floor every model must beat
+    lightgbm: {}    # strong, honest baseline on every size including full
+    # PLAN 3 "Default + kurzes Tuning": 12 random-search candidates from a search space fixed in
+    # advance (advent.models._search_space), ranked on a holdout of whole flight days, then
+    # refit on the whole sample. Up to 1M rows: 13 fits per run.
+    lightgbm_tuned: {max_n: 1000000}
+    # Metered API runs, one paid run per seed. Seeds as budgeted in PLAN 4a: 3 up to 100k, 2 at
+    # 300k, 1 above; about 8.4M tokens per task by its cost table.
+    tabpfn4:
+      max_n: 10000000
+      sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1, 3000000: 1, full: 1}
+    # PLAN 4a: 10k, 100k and 1M (TabPFN-3.5's ~1M-row limit), one seed each; ~2.5M per task.
+    tabpfn35:
+      max_n: 1000000
+      sizes: {10000: 1, 100000: 1, 1000000: 1}
+
+budget:
+  max_tokens_per_run: null
+  # Overall API cap below the 40M allowance. The API runs of this config and backblaze.yaml
+  # need ~33M by PLAN 4a's cost table (~21.8M here), leaving ~5M for retries and `make quick`.
+  max_tokens_total: 38000000

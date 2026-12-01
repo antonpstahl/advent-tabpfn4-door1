@@ -1,0 +1,101 @@
+# Backblaze Drive Stats: "will this drive fail within 30 days?" (rare-event classification).
+# Data: https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data (cite Backblaze;
+# the data itself may not be sold). Parameters: see the docstring of advent/data/backblaze.py.
+name: backblaze
+
+dataset:
+  source: backblaze
+  # The two most recent complete quarters on 2026-12-01 (Q3 2026 was published 2026-11-03).
+  # Archives: 2.09 GB + 1.83 GB, about 350k-370k drives per day.
+  quarters: ["2026Q2", "2026Q3"]
+  # Q2 without its first week, which only feeds the 7-day SMART deltas. 84 days x ~278k
+  # train-serial rows per day = ~23M pool rows: more than TabPFN-4's 10M context, so the
+  # "which 10M rows?" strategies (uniform / case_control / recent / spread) really have to choose.
+  train_window: {start: "2026-04-08", end: "2026-06-30"}
+  # August, one calendar month after a gap: train labels look ahead until 2026-07-29 and must not
+  # see test-period failures (2026-06-30 + 30 days < 2026-08-01). The labels of the last test day
+  # need failures until 2026-08-31 + 29 days = 2026-09-29, still inside Q3.
+  test_window: {start: "2026-08-01", end: "2026-08-31"}
+  # Lead time to replace a drive; also gives each failing drive up to 30 positive rows.
+  horizon_days: 30
+  # 20% of the serial numbers (md5 hash buckets) are test-only: no drive in both train and test.
+  test_serial_fraction: 0.2
+  # ~2.2M test rows in August: keep every positive (~2k) and a 100k uniform sample of the
+  # negatives; TEST_WEIGHT (~22) restores the true prevalence in weighted metrics.
+  test_negatives: 100000
+  # Raw values only (normalized values are vendor-scaled copies). Non-null share in the
+  # 2026-07-08..21 train pool in brackets; smart_9 (power-on hours) becomes age_days.
+  smart_attributes:
+    - 5    # reallocated sectors (0.99): Backblaze's five failure indicators are 5/187/188/197/198
+    - 187  # reported uncorrectable errors (0.31, Seagate only)
+    - 188  # command timeouts (0.31, Seagate only)
+    - 197  # current pending sectors (0.98)
+    - 198  # offline uncorrectable sectors (0.99)
+    - 1    # read error rate (1.00)
+    - 3    # spin-up time (0.99)
+    - 4    # start/stop count (0.99)
+    - 7    # seek error rate (0.99)
+    - 12   # power cycles (1.00)
+    - 192  # power-off retracts (1.00)
+    - 193  # load/unload cycles (0.99)
+    - 194  # temperature (1.00)
+    - 196  # reallocation events (0.65; all vendors but Seagate)
+    - 199  # UDMA CRC errors (0.99)
+    - 240  # head flying hours (0.65)
+    - 241  # total LBAs written (0.45)
+    - 242  # total LBAs read (0.45)
+    # Left out: 10 (spin retries: non-null, but zero on practically every drive), attributes of
+    # small fleets (184, 189: ~0.05) and 190 (airflow temperature, a Seagate copy of 194).
+  # Change of the failure indicators over the past week: a drive that is degrading now.
+  smart_deltas: {days: 7, attributes: [5, 187, 188, 197, 198]}
+  # Deliberately 0.2, not 0.5: 187 and 188 are only reported by Seagate drives (~31% of rows) yet
+  # are among the strongest failure signals; 0.5 would drop them along with 241/242. The
+  # threshold remains a guard against attributes that turn out (almost) empty.
+  min_coverage: 0.2
+  sample_seed: 0
+
+tasks:
+  - {name: fails_30d, type: classification, target: fails_within_30d}
+
+experiment:
+  # n_train -> seeds. Small samples are noisy (~0.1% positives: ~10 in 10k rows), so they get
+  # more seeds; large sizes get 1-2 (plus bootstrap CIs on the fixed test set) for the API budget.
+  sizes:
+    10000: 5
+    30000: 5
+    100000: 5
+    300000: 3
+    1000000: 2
+    3000000: 1
+    10000000: 1
+  # PLAN research question 5: which 10M of the ~23M pool rows to use.
+  strategies: [uniform, case_control, recent, spread]
+  strategy_sizes:
+    case_control: [100000, 1000000, 10000000]  # also the "all positives in 100k" control
+    recent: [1000000, 10000000]
+    spread: [1000000, 10000000]
+  models:
+    prior: {}
+    lightgbm: {}
+    # PLAN 3 "Default + kurzes Tuning": a random search fixed in advance, ranked on a holdout of
+    # whole drives (see flights.yaml).
+    lightgbm_tuned: {max_n: 1000000, strategies: [uniform]}
+    # Metered: seeds as budgeted in PLAN 4a (3 up to 100k, 2 at 300k, 1 above), plus the control
+    # experiment "all positives in 100k" (PLAN 2, question 2) with the same 3 seeds: ~8.6M
+    # tokens. recent and spread are compared with LightGBM first, for free; the winner then gets
+    # one TabPFN-4 run (PLAN 4a, option a): add it to strategies and strategy_sizes here, e.g.
+    # spread: [1000000] (~2.4M tokens).
+    tabpfn4:
+      max_n: 10000000
+      sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1, 3000000: 1, 10000000: 1}
+      strategies: [uniform, case_control]
+      strategy_sizes: {case_control: [100000]}
+    # PLAN 4a: 10k, 100k and 1M, one seed each (~2.5M tokens).
+    tabpfn35:
+      max_n: 1000000
+      sizes: {10000: 1, 100000: 1, 1000000: 1}
+      strategies: [uniform]
+
+budget:
+  max_tokens_per_run: null
+  max_tokens_total: 38000000   # shared with flights.yaml: ~33M planned in total (PLAN 4a)

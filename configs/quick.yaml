@@ -1,0 +1,32 @@
+# Smoke test on real data (`make quick`): one month of flights, small samples, a few minutes on
+# a laptop. Same tasks and budget block as flights.yaml, so the whole pipeline is exercised.
+name: flights_quick
+
+dataset:
+  source: bts
+  # November trains, December tests: the same test month as flights.yaml, so `make all` reuses
+  # these two downloads. November 2025 is unusual: cancellations jumped to 4-12 % a day on
+  # Nov 7-13 (FAA-ordered flight cuts during the federal shutdown), 2.5 % over the month.
+  train_months: {start: "2025-11", end: "2025-11"}
+  test_months: {start: "2025-12", end: "2025-12"}
+  test_rows: 20000             # ~300 cancelled flights in the test set at December's ~1.5 %
+  max_train_pool_rows: 300000  # of ~571k November flights; keeps preparation to seconds
+  sample_seed: 0
+
+tasks:
+  - {name: arr_delay, type: regression, target: arr_delay_min}
+  - {name: cancelled, type: classification, target: cancelled}
+
+experiment:
+  sizes:
+    10000: 2
+    100000: 1
+  strategies: [uniform]
+  models:
+    prior: {}
+    lightgbm: {}
+    tabpfn4: {max_n: 100000, max_seeds: 1}
+
+budget:
+  max_tokens_per_run: null
+  max_tokens_total: 38000000   # the same overall cap as flights.yaml

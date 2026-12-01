@@ -1,0 +1,55 @@
+[project]
+name = "advent-tabpfn4"
+version = "0.1.0"
+description = "Advent of TabPFN-4, door 1: what do 10 million rows buy? Learning curves on drive failures and flight delays."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+  "duckdb>=1.1",
+  "numpy>=1.26",
+  "pandas>=2.2",
+  "pyarrow>=17",
+  "scikit-learn>=1.5",
+  "lightgbm>=4.5",
+  "matplotlib>=3.9",
+  "pyyaml>=6.0",
+  "psutil>=6.0",
+  "requests>=2.32",
+  "tqdm>=4.66",
+  "python-dotenv>=1.0",
+  "tabpfn-client>=0.11.2",
+  "threadpoolctl>=3.1",
+]
+
+[project.optional-dependencies]
+catboost = ["catboost>=1.2.7"]
+
+[project.scripts]
+advent = "advent.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/advent"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "network: needs internet access (downloads data)",
+  "slow: takes longer than a few seconds",
+]

@@ -1,0 +1,39 @@
+# Offline pipeline check on synthetic data: `make smoke`, about a minute on a laptop.
+# Exercises every sampling strategy, the local models and the skip path of an API model.
+name: smoke
+dataset:
+  source: synthetic
+  n_train_pool: 200000
+  n_test: 20000
+  n_groups: 5000
+  positive_rate: 0.01
+  n_numeric: 8
+  n_categorical: 2
+  seed: 0
+tasks:
+  - {name: y_cls, type: classification, target: y_cls}
+  - {name: y_reg, type: regression, target: y_reg}
+experiment:
+  sizes:
+    1000: 2
+    10000: 2
+    100000: 1
+    full: 1
+  strategies: [uniform, case_control, recent, spread]
+  strategy_sizes:
+    case_control: [10000]
+    recent: [10000]
+    spread: [10000]
+  max_pos_frac: 0.5
+  bootstrap: {n_boot: 200, alpha: 0.05}
+  models:
+    prior: {}
+    lightgbm: {}
+    lightgbm_tuned: {max_n: 10000, strategies: [uniform]}
+    hgb: {}
+    # API model: `make smoke` runs without an API key, so these runs end as "skipped" with the
+    # reason in runs.csv. That skip path is part of what the smoke test checks.
+    tabpfn4: {max_n: 10000, max_seeds: 1}
+budget:
+  max_tokens_per_run: 1000000
+  max_tokens_total: 2000000

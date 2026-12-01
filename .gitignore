@@ -1,0 +1,22 @@
+# Python / tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.DS_Store
+
+# Secrets: the API key lives in .env (see .env.example)
+.env
+
+# Data (downloaded and prepared by `make data`; checksums are in configs/checksums/).
+# Anchored to the root: an unanchored data/ would also ignore the code in src/advent/data/.
+/data/
+
+# Per-run test-set predictions are large; runs.csv and figures are committed
+results/predictions/
+
+# Outputs of the pipeline checks `make smoke` and `make quick`
+results/checks/
