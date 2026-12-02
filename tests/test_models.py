@@ -168,11 +168,11 @@ def test_tabpfn_raises_not_implemented_while_the_api_is_off(monkeypatch):
 
 @pytest.mark.skipif(HAS_CATBOOST, reason="catboost is installed")
 def test_catboost_missing_gives_a_clear_error():
-    with pytest.raises(ImportError, match="uv sync --extra catboost"):
+    with pytest.raises(ImportError, match="run make setup"):
         get_model("catboost", "classification")
 
 
-@pytest.mark.skipif(not HAS_CATBOOST, reason="optional extra catboost is not installed")
+@pytest.mark.skipif(not HAS_CATBOOST, reason="catboost is not installed")
 @pytest.mark.parametrize("task_type", TASKS)
 def test_catboost_fit_predict(task_type, data):
     X, y, X_test, _ = data

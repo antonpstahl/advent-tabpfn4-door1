@@ -53,6 +53,11 @@ experiment:
     # whole sample: 13 fits per run. On every size, so that TabPFN-4 meets a tuned baseline at
     # 3M and 10M too (on Backblaze the default at 10M scored below the tuned model at 1M).
     lightgbm_tuned: {}
+    # Second baseline family, strong on high-cardinality categories (5,600 routes): the same
+    # seeds as TabPFN-4 up to 1M, so both models meet on identical samples. Not beyond 1M,
+    # where a CPU fit takes hours (depth 8, up to 3,000 rounds).
+    catboost:
+      sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1}
     # Metered API runs, one paid run per seed. Seeds as budgeted in PLAN 4a: 3 up to 100k, 2 at
     # 300k, 1 above; about 8.4M tokens per task by its cost table.
     tabpfn4:

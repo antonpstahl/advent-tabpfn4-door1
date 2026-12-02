@@ -15,6 +15,7 @@ name = "advent-tabpfn4"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "catboost" },
     { name = "duckdb" },
     { name = "lightgbm" },
     { name = "matplotlib" },
@@ -32,11 +33,6 @@ dependencies = [
     { name = "tqdm" },
 ]
 
-[package.optional-dependencies]
-catboost = [
-    { name = "catboost" },
-]
-
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
@@ -45,7 +41,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "catboost", marker = "extra == 'catboost'", specifier = ">=1.2.7" },
+    { name = "catboost", specifier = ">=1.2.7" },
     { name = "duckdb", specifier = ">=1.1" },
     { name = "lightgbm", specifier = ">=4.5" },
     { name = "matplotlib", specifier = ">=3.9" },
@@ -61,7 +57,6 @@ requires-dist = [
     { name = "threadpoolctl", specifier = ">=3.1" },
     { name = "tqdm", specifier = ">=4.66" },
 ]
-provides-extras = ["catboost"]
 
 [package.metadata.requires-dev]
 dev = [

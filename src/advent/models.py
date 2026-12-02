@@ -22,7 +22,7 @@ Local models
     lightgbm        sensible defaults + early stopping on an internal 10% validation split
     lightgbm_tuned  fixed random-search budget on a holdout of the training sample, then refit
     hgb             sklearn HistGradientBoosting (native categoricals only for <= 255 codes)
-    catboost        optional extra; clear error if not installed
+    catboost        CatBoost: ordered target statistics for the categorical columns
     Validation and tuning holdouts take whole groups when groups are given: rows of one day or
     one drive are near-copies, so a random row split would reward memorising the day or the
     drive and keep boosting long after the test period stopped profiting.
@@ -323,7 +323,7 @@ class HGBModel(BaseModel):
 
 
 class CatBoostModel(BaseModel):
-    """CatBoost (optional extra) with early stopping on 10% of the rows, or of the groups."""
+    """CatBoost with early stopping on 10% of the rows, or of the groups."""
 
     name = "catboost"
 
@@ -331,10 +331,9 @@ class CatBoostModel(BaseModel):
         super().__init__(task_type, params, seed)
         try:
             import catboost
-        except ImportError as err:
-            raise ImportError(
-                "Model 'catboost' needs the optional extra: uv sync --extra catboost"
-            ) from err
+        except ImportError as err:  # a dependency since 2026-12-02; an old environment lacks it
+            message = "Model 'catboost' needs the catboost package: run make setup"
+            raise ImportError(message) from err
         self._catboost = catboost
 
     def fit(

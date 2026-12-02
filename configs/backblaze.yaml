@@ -81,6 +81,11 @@ experiment:
     # on every size: the default at 10M (PR-AUC 0.083) scored below the tuned model at 1M (0.139)
     # in the free exploratory runs of 2026-12-01.
     lightgbm_tuned: {strategies: [uniform]}
+    # Second baseline family (80 drive models, 6 data centers as categories): the same seeds
+    # as TabPFN-4 up to 1M, on the uniform samples (see flights.yaml).
+    catboost:
+      sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1}
+      strategies: [uniform]
     # Metered: seeds as budgeted in PLAN 4a (3 up to 100k, 2 at 300k, 1 above), plus the control
     # experiment "all positives in 100k" (PLAN 2, question 2) with the same 3 seeds: ~8.6M
     # tokens. The other strategies are compared with LightGBM first, for free; the winner then
