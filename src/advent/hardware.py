@@ -5,13 +5,21 @@ hardware_info() -> dict with keys
     ram_gb (float), os (str), python (str)
 package_versions(names=DEFAULT_PACKAGES) -> dict[str, str]   installed distributions only
 git_commit() -> str   short hash, "-dirty" suffix with uncommitted changes, "nogit" otherwise
-PeakMemory(interval=0.1): context manager. A daemon thread samples the RSS of this process and
-    its children; after exit, .peak_rss_gb (float) and .peak_vram_gb (float | None, from
-    torch.cuda.max_memory_allocated when torch with CUDA is importable).
+PeakMemory(interval=0.1): context manager. A daemon thread samples the memory of this process and
+    its children; after exit, .peak_rss_gb (float: resident set size), .mem_start_gb and
+    .mem_peak_gb (float: the physical footprint on macOS, else the RSS, at entry and at the
+    peak) and .peak_vram_gb (float | None, from torch.cuda.max_memory_allocated when torch
+    with CUDA is importable).
+    On macOS the footprint is the measure to report: pages the system compresses under memory
+    pressure leave the RSS but still count there, so RSS understates use and differs between
+    identical runs. mem_peak_gb - mem_start_gb is what the measured block added (a lower
+    bound: memory that earlier work freed and the allocator kept is reused unseen).
 """
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import importlib.metadata
 import platform
 import shutil
@@ -83,10 +91,12 @@ def git_commit() -> str:
 
 
 class PeakMemory:
-    """Peak memory of a block: `with PeakMemory() as mem: ...`, then mem.peak_rss_gb.
+    """Peak memory of a block: `with PeakMemory() as mem: ...`, then mem.mem_peak_gb.
 
-    A daemon thread adds up the resident set size of this process and its children every
-    `interval` seconds, plus once on entry and once on exit; shorter spikes can be missed.
+    A daemon thread adds up the memory of this process and its children every `interval`
+    seconds, plus once on entry and once on exit; shorter spikes can be missed. Two measures:
+    the resident set size (peak_rss_gb) and the physical footprint on macOS, else the RSS
+    (mem_start_gb at entry, mem_peak_gb at the peak; see the module docstring).
     peak_vram_gb is torch's peak allocated CUDA memory over all devices if torch has been
     imported (by the measured code or before) and sees a GPU, else None. PeakMemory never
     imports torch itself, which would add its own memory to the measurement.
@@ -95,9 +105,12 @@ class PeakMemory:
     def __init__(self, interval: float = 0.1) -> None:
         self.interval = interval
         self.peak_rss_gb = 0.0
+        self.mem_start_gb = 0.0
+        self.mem_peak_gb = 0.0
         self.peak_vram_gb: float | None = None
         self._process = psutil.Process()
-        self._peak_bytes = 0
+        self._peak_rss = 0
+        self._peak_mem = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -106,7 +119,9 @@ class PeakMemory:
         if cuda is not None:
             for device in range(cuda.device_count()):
                 cuda.reset_peak_memory_stats(device)
-        self._peak_bytes = self._rss()
+        self._peak_rss, start = self._usage()
+        self._peak_mem = start
+        self.mem_start_gb = start / GIB
         self._stop.clear()
         self._thread = threading.Thread(target=self._sample, name="PeakMemory", daemon=True)
         self._thread.start()
@@ -116,8 +131,9 @@ class PeakMemory:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
-        self._peak_bytes = max(self._peak_bytes, self._rss())
-        self.peak_rss_gb = self._peak_bytes / GIB
+        self._record(*self._usage())
+        self.peak_rss_gb = self._peak_rss / GIB
+        self.mem_peak_gb = self._peak_mem / GIB
         cuda = _torch_cuda()
         if cuda is not None:
             devices = range(cuda.device_count())
@@ -125,16 +141,94 @@ class PeakMemory:
 
     def _sample(self) -> None:
         while not self._stop.wait(self.interval):
-            self._peak_bytes = max(self._peak_bytes, self._rss())
+            self._record(*self._usage())
 
-    def _rss(self) -> int:
-        total = self._process.memory_info().rss
-        for child in self._process.children(recursive=True):
+    def _record(self, rss: int, mem: int) -> None:
+        self._peak_rss = max(self._peak_rss, rss)
+        self._peak_mem = max(self._peak_mem, mem)
+
+    def _usage(self) -> tuple[int, int]:
+        """(RSS, memory) in bytes of this process and its children; memory as in the docstring."""
+        processes = [self._process]
+        with contextlib.suppress(psutil.Error):
+            processes += self._process.children(recursive=True)
+        rss = mem = 0
+        for process in processes:
             try:
-                total += child.memory_info().rss
+                resident = process.memory_info().rss
             except psutil.Error:  # the child exited or is not ours to inspect
                 continue
-        return total
+            rss += resident
+            footprint = _phys_footprint(process.pid)
+            mem += resident if footprint is None else footprint
+        return rss, mem
+
+
+class _RusageInfoV4(ctypes.Structure):
+    """struct rusage_info_v4 of <sys/resource.h> (macOS), as proc_pid_rusage fills it."""
+
+    _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
+        (f"ri_{name}", ctypes.c_uint64)
+        for name in [
+            "user_time",
+            "system_time",
+            "pkg_idle_wkups",
+            "interrupt_wkups",
+            "pageins",
+            "wired_size",
+            "resident_size",
+            "phys_footprint",
+            "proc_start_abstime",
+            "proc_exit_abstime",
+            "child_user_time",
+            "child_system_time",
+            "child_pkg_idle_wkups",
+            "child_interrupt_wkups",
+            "child_pageins",
+            "child_elapsed_abstime",
+            "diskio_bytesread",
+            "diskio_byteswritten",
+            "cpu_time_qos_default",
+            "cpu_time_qos_maintenance",
+            "cpu_time_qos_background",
+            "cpu_time_qos_utility",
+            "cpu_time_qos_legacy",
+            "cpu_time_qos_user_initiated",
+            "cpu_time_qos_user_interactive",
+            "billed_system_time",
+            "serviced_system_time",
+            "logical_writes",
+            "lifetime_max_phys_footprint",
+            "instructions",
+            "cycles",
+            "billed_energy",
+            "serviced_energy",
+            "interval_max_phys_footprint",
+            "runnable_time",
+        ]
+    ]
+
+
+RUSAGE_INFO_V4 = 4
+_LIBSYSTEM: list[Any] = []  # the loaded libSystem, once tried ([None] if it cannot be loaded)
+
+
+def _phys_footprint(pid: int) -> int | None:
+    """The physical footprint in bytes of a process on macOS (proc_pid_rusage), else None."""
+    if sys.platform != "darwin":
+        return None
+    if not _LIBSYSTEM:
+        try:
+            _LIBSYSTEM.append(ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True))
+        except OSError:
+            _LIBSYSTEM.append(None)
+    library = _LIBSYSTEM[0]
+    if library is None:
+        return None
+    info = _RusageInfoV4()
+    if library.proc_pid_rusage(int(pid), RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
+        return None
+    return int(info.ri_phys_footprint)
 
 
 def _run(*command: str, cwd: Path | None = None) -> str | None:

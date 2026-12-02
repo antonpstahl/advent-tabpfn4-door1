@@ -74,9 +74,12 @@ def synthetic_config(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture
 def results_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A fresh, empty results directory for runs.csv and predictions of one test."""
+    """A fresh, empty results directory for runs.csv, predictions, bootstrap replicates and
+    pending records of one test."""
     from advent import ledger, run
 
     monkeypatch.setattr(ledger, "RUNS_CSV", tmp_path / "runs.csv")
     monkeypatch.setattr(run, "PREDICTIONS_DIR", tmp_path / "predictions")
+    monkeypatch.setattr(run, "BOOTSTRAP_DIR", tmp_path / "bootstrap")
+    monkeypatch.setattr(run, "PENDING_DIR", tmp_path / "pending")
     return tmp_path

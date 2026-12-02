@@ -13,9 +13,9 @@ import pandas as pd
 import pytest
 import yaml
 
-from advent import ledger, models_tabpfn, run
+from advent import ledger, models_tabpfn, plots, run
 from advent.budget import spent_tokens
-from advent.config import ConfigError, validate_config
+from advent.config import ConfigError, load_config, validate_config
 from advent.data import load_dataset, load_meta, synthetic
 from advent.schema import (
     CLASSIFICATION_METRICS,
@@ -214,10 +214,35 @@ def test_run_hash_follows_what_decides_the_outcome() -> None:
     cfg["experiment"]["max_pos_frac"] = 0.3
     assert run.run_hash(uniform, cfg, "v1") == base[uniform]  # uniform samples ignore it
     assert run.run_hash(case_control, cfg, "v1") != base[case_control]
+    scoring = run.eval_hash(cfg)
     cfg["experiment"]["bootstrap"] = {"n_boot": 50, "alpha": 0.05}
-    assert run.run_hash(uniform, cfg, "v1") != base[uniform]
+    assert run.run_hash(uniform, cfg, "v1") == base[uniform]  # how it is scored: eval_hash
+    assert run.eval_hash(cfg) != scoring
     cfg = config(strategies=["uniform", "case_control"], models={"m": {"params": {"a": 2}}})
     assert run.run_hash(uniform, cfg, "v1") != base[uniform]
+
+
+def test_tabpfn_run_hash_follows_the_request_not_the_spelling() -> None:
+    api = RunSpec("toy_config", "toy", "cls", "classification", "y_cls", "tabpfn4", "uniform", 9, 0)
+
+    def key(params: dict[str, Any], model: str = "tabpfn4") -> str:
+        cfg = config(models={model: {"params": params}})
+        return run.run_hash(dataclasses.replace(api, model=model), cfg, "v1")
+
+    assert key({}) == key({"n_estimators": 4}) == key({"model_version": "v4", "backend": "api"})
+    assert key({"n_estimators": 1}) != key({})
+    assert key({"n_estimators": 1}, "tabpfn4_1est") == key({"n_estimators": 1})  # a variant
+    assert key({}, "tabpfn35") != key({})
+
+
+def test_full_size_has_a_run_id_of_its_own() -> None:
+    specs = run.plan_runs(config(sizes={100: 1, "full": 1}), META, {"cls": 5000, "reg": 4000})
+    full = [s for s in specs if s.full]
+    assert [(s.task, s.n_train) for s in full] == [("cls", 5000), ("reg", 4000)]
+    # a re-prepared pool of another size is the same run, never a new one billed silently
+    assert full[0].run_id == "toy__cls__m__uniform__nfull__s0"
+    listed = run.plan_runs(config(sizes={1000: 1, "full": 3}), META, {"cls": 1000, "reg": 1000})
+    assert not any(s.full for s in listed)  # "full" equal to a listed size is that size
 
 
 def test_data_version_ignores_paths_and_notes_but_not_the_data() -> None:
@@ -252,6 +277,7 @@ class FakeModel:
     ) -> None:
         self.name, self.params, self.seed, self.calls = name, params or {}, seed, calls
         self.backend = "api" if name.startswith("tabpfn") else "local"
+        self.on_pending = None  # set by the runner for API runs
 
     def fit(
         self,
@@ -262,19 +288,34 @@ class FakeModel:
     ) -> "FakeModel":
         if "fail" in self.params:
             raise ValueError(self.params["fail"])
+        if self.calls.fit_error is not None:
+            raise self.calls.fit_error
         self.X, self.y, self.cat_cols, self.groups = X, y, cat_cols, groups
         return self
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
+        if self.calls.pending_error is not None and self.backend == "api":
+            self.on_pending(PENDING_RECORD)  # the server accepted the prediction, then the wait
+            raise self.calls.pending_error  # broke off
         if self.calls.predict_error is not None:
             raise self.calls.predict_error
         return np.full(len(X), float(np.mean(self.y)))
+
+    def resume(self, record: dict[str, Any]) -> np.ndarray:
+        """Fetch an accepted prediction by its record: no new predict request."""
+        self.calls.resumed.append(record)
+        if self.calls.resume_error is not None:
+            raise self.calls.resume_error
+        return np.full(self.calls.test_rows, 0.25)
+
+    def still_pending(self) -> bool:
+        return self.calls.still_pending
 
     def version(self) -> str:
         return f"fake {self.name}"
 
     def last_usage_tokens(self) -> int | None:
-        return None
+        return self.calls.charge if self.backend == "api" else None
 
     def info(self) -> dict[str, Any]:
         return {"seed": self.seed, **self.params}
@@ -289,8 +330,15 @@ def fakes(monkeypatch: pytest.MonkeyPatch, results_dir: Path) -> Iterator[Simple
         boots=[],
         corrections=[],
         unavailable=set(),
+        fit_error=None,  # raised by every fake model's fit
         predict_error=None,  # raised by every fake model's predict
+        pending_error=None,  # raised by an API model's predict after the server accepted it
         boot_error=None,  # raised by the bootstrap, i.e. after predict
+        resumed=[],  # the records API models were asked to resume
+        resume_error=None,
+        still_pending=False,  # whether the client still holds the prediction after an error
+        test_rows=0,  # rows a resumed prediction has
+        charge=None,  # measured tokens of every API run
     )
 
     def sample_indices(pool_size, n, seed, strategy="uniform", **arrays):
@@ -307,11 +355,11 @@ def fakes(monkeypatch: pytest.MonkeyPatch, results_dir: Path) -> Iterator[Simple
         names = CLASSIFICATION_METRICS if task_type == "classification" else REGRESSION_METRICS
         return dict.fromkeys(names, 0.5)
 
-    def bootstrap_ci(task_type, metric, y_true, y_pred, **options):
+    def bootstrap_interval(task_type, metric, y_true, y_pred, **options):
         if calls.boot_error is not None:
             raise calls.boot_error
         calls.boots.append(SimpleNamespace(metric=metric, n_test=len(y_true), **options))
-        return 0.4, 0.6
+        return 0.4, 0.6, np.full(options["n_boot"], 0.5)
 
     def prior_correction(p, pool_prevalence, sample_prevalence):
         calls.corrections.append((pool_prevalence, sample_prevalence))
@@ -329,7 +377,7 @@ def fakes(monkeypatch: pytest.MonkeyPatch, results_dir: Path) -> Iterator[Simple
         "sample_indices": sample_indices,
         "get_model": get_model,
         "compute_metrics": compute_metrics,
-        "bootstrap_ci": bootstrap_ci,
+        "bootstrap_interval": bootstrap_interval,
         "prior_correction": prior_correction,
         "PeakMemory": PeakMemory,
         "hardware_info": lambda: hardware,
@@ -350,6 +398,12 @@ def metered(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(models_tabpfn, "remaining_tokens", lambda: None)
 
 
+@pytest.fixture
+def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner sees an API key, which a resume needs; nothing else does (models are fakes)."""
+    monkeypatch.setattr(run, "api_token", lambda: "fake-key-for-tests")
+
+
 def edited(source: Path, target: Path, edit: Callable[[dict[str, Any]], object]) -> Path:
     """Write a copy of a YAML config with `edit` applied."""
     cfg = yaml.safe_load(source.read_text())
@@ -367,6 +421,17 @@ def per_token(tokens_per_row: int) -> Callable[..., int]:
 
 API_RUN = "synth__y_cls__tabpfn4__uniform__n500__s0"
 API_ONLY = {"tasks": ["y_cls"], "strategies": ["uniform"], "models": ["tabpfn4"]}
+PENDING_ID = "1305a94b-0000-4000-8000-000000000001"
+PENDING_RECORD = {
+    "model_id": "fit-1",
+    "pending_prediction": {"fitted_test_set_id": PENDING_ID, "output_type": "probas"},
+}
+
+
+def drop_last_row(results_dir: Path) -> None:
+    """runs.csv without its last row: as if the process had died before writing it."""
+    path = results_dir / "runs.csv"
+    path.write_text("".join(path.read_text().splitlines(keepends=True)[:-1]))
 
 
 def test_rows_predictions_and_skips(
@@ -389,9 +454,12 @@ def test_rows_predictions_and_skips(
     assert (local["model_version"] == "fake " + local["model"]).all()
     assert local["model_info"].map(lambda text: json.loads(text)["seed"]).eq(local["seed"]).all()
     assert (runs["data_version"] == load_meta("synth").version()).all()
-    # every model has params {}: one hash for case_control samples, one for the rest
+    # local models have params {}: one hash for case_control samples, one for the rest; TabPFN
+    # is fingerprinted by what its requests send (model version, estimators)
     assert runs["run_hash"].str.fullmatch("[0-9a-f]{12}").all()
-    assert runs.groupby(runs["strategy"] == "case_control")["run_hash"].nunique().eq(1).all()
+    assert local.groupby(local["strategy"] == "case_control")["run_hash"].nunique().eq(1).all()
+    assert not set(api["run_hash"]) & set(local["run_hash"])
+    assert runs["eval_hash"].nunique() == 1 and runs["test_sha256"].str.len().eq(64).all()
 
     first = runs.iloc[0]
     assert (first["hardware_cpu"], first["git_commit"], first["python_version"]) == (
@@ -412,8 +480,11 @@ def test_rows_predictions_and_skips(
     cls, reg = local[local["task"] == "y_cls"], local[local["task"] == "y_reg"]
     assert (cls["metric_main_name"] == "pr_auc").all() and cls["rmse"].isna().all()
     assert (cls["n_pos_train"] / cls["n_train"] == cls["train_prevalence"]).all()
+    # distinct groups (drives) behind the positive rows: never more than the rows
+    assert (cls["n_pos_groups"] <= cls["n_pos_train"]).all() and (cls["n_pos_groups"] > 0).all()
     assert (reg["metric_main_name"] == "rmse").all() and reg["pr_auc"].isna().all()
     assert reg[["pool_prevalence", "n_pos_train", "train_prevalence"]].isna().all().all()
+    assert reg["n_pos_groups"].isna().all()
 
     files = sorted(path.name for path in (results_dir / "predictions").iterdir())
     assert files == sorted(f"{run_id}.parquet" for run_id in local["run_id"])
@@ -421,6 +492,10 @@ def test_rows_predictions_and_skips(
         predictions = pd.read_parquet(results_dir / "predictions" / f"{row.run_id}.parquet")
         assert list(predictions.columns) == list(PRED_COLUMNS) and len(predictions) == row.n_test
         assert predictions["y_true"].notna().all()
+        assert run._stamp_of(row.run_id)["timestamp_utc"] == row.timestamp_utc  # its attempt
+        replicates = np.load(results_dir / "bootstrap" / f"{row.run_id}.npy")
+        assert replicates.dtype == np.float32 and replicates.size == 20  # n_boot of the config
+    assert not (results_dir / "pending").exists()  # API runs only
 
     out = capsys.readouterr().out
     assert "synth: 45 runs planned, 0 already done, 45 to go" in out
@@ -527,30 +602,540 @@ def test_budget_decides_and_refusals_are_skipped(
     assert len(fakes.models) == 1  # refused runs never build or call the model
 
 
-def test_changed_settings_rerun_local_models_but_never_rebill_api_runs(
-    fakes: SimpleNamespace, metered: None, synthetic_config: Path, tmp_path: Path
+def test_changing_settings_and_back_never_bills_a_finished_api_run_again(
+    fakes: SimpleNamespace,
+    metered: None,
+    synthetic_config: Path,
+    results_dir: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     subset = {"tasks": ["y_cls"], "strategies": ["uniform"], "sizes": [500]}
-    assert len(run.run_experiment(synthetic_config, **subset)) == 5  # prior, lightgbm x 2; API
+    first = run.run_experiment(synthetic_config, **subset)  # prior, lightgbm x 2; API x 1
+    assert len(first) == 5 and len(fakes.models) == 5
+    paid = first[first["model"] == "tabpfn4"].iloc[0]
+    spent = spent_tokens(ledger.load_runs())
+
+    def variant(name: str, edit: Callable[[dict[str, Any]], object]) -> Path:
+        return edited(synthetic_config, tmp_path / f"{name}.yaml", edit)
+
+    # 1. Other bootstrap settings: every run is scored again from its saved predictions
+    boot = variant("boot", lambda cfg: cfg["experiment"]["bootstrap"].update(n_boot=30))
+    rescored = run.run_experiment(boot, **subset)
+    assert len(rescored) == 5 and (rescored["status"] == "ok").all()
+    assert len(fakes.models) == 5  # nothing was fitted, nothing was billed
+    assert set(rescored["eval_hash"]) == {run.eval_hash(load_config(boot))}
+    assert [b.n_boot for b in fakes.boots[-5:]] == [30] * 5
+    assert np.load(results_dir / "bootstrap" / f"{API_RUN}.npy").size == 30
+    assert spent_tokens(ledger.load_runs()) == spent
+    # 2. ... and back: scored again, still nothing runs
+    assert len(run.run_experiment(synthetic_config, **subset)) == 5
+    assert len(fakes.models) == 5 and spent_tokens(ledger.load_runs()) == spent
+    assert "no new tokens (evaluated from saved predictions)" in capsys.readouterr().out
+
+    # 3. Other model parameters: the API run is stale, skipped with the command for it alone
+    one = variant("one", lambda cfg: cfg["experiment"]["models"]["tabpfn4"].update(
+        params={"n_estimators": 1}))  # fmt: skip
+    stale = run.run_experiment(one, **subset)
+    assert list(stale["model"]) == ["tabpfn4"] and list(stale["status"]) == ["skipped"]
+    reason = stale["error"].iloc[0]
+    assert reason.startswith("finished earlier with other settings (the model's parameters")
+    assert "--force --models tabpfn4 --tasks y_cls --strategies uniform --sizes 500" in reason
+    assert len(fakes.models) == 5
+    assert "tabpfn4" not in set(plots.completed(ledger.load_runs(), "synth", "y_cls")["model"])
+
+    # 4. ... and back: the paid row is shown again, without a model, a request or new tokens
+    restored = run.run_experiment(synthetic_config, **subset)
+    assert list(restored["status"]) == ["ok"]
+    assert restored["timestamp_utc"].iloc[0] == paid["timestamp_utc"]  # the same attempt
+    assert len(fakes.models) == 5
+    runs = ledger.load_runs()
+    assert (runs["status"] == "started").sum() == 1  # the first attempt's write-ahead row only
+    assert spent_tokens(runs) == spent
+    assert "tabpfn4" in set(plots.completed(runs, "synth", "y_cls")["model"])
+    assert run.run_experiment(synthetic_config, **subset).empty  # all done now
+    assert "shown again" in capsys.readouterr().out
+
+    # 5. Writing a default out changes nothing
+    four = variant("four", lambda cfg: cfg["experiment"]["models"]["tabpfn4"].update(
+        params={"n_estimators": 4}))  # fmt: skip
+    assert run.run_experiment(four, **subset).empty
+
+    # 6. --force alone runs the baselines again; naming the API model buys it again
+    forced = run.run_experiment(synthetic_config, force=True, **subset)
+    assert set(forced["model"]) == {"prior", "lightgbm"}
+    named = run.run_experiment(synthetic_config, force=True, models=["tabpfn4"], **subset)
+    assert list(named["status"]) == ["ok"] and len(fakes.models) == 5 + 4 + 1
+
+
+def test_a_stale_runs_command_names_that_run_alone(
+    fakes: SimpleNamespace, metered: None, synthetic_config: Path, tmp_path: Path
+) -> None:
+    subset = {"tasks": ["y_cls"], "models": ["tabpfn4"], "sizes": [500]}
+    first = run.run_experiment(synthetic_config, **subset)  # four strategies, one seed each
+    assert len(first) == 4 and (first["status"] == "ok").all()
     changed = edited(
-        synthetic_config,
-        tmp_path / "synth.yaml",
-        lambda cfg: cfg["experiment"]["bootstrap"].update(n_boot=30),
+        synthetic_config, tmp_path / "frac.yaml", lambda c: c["experiment"].update(max_pos_frac=0.3)
     )
+    stale = run.run_experiment(changed, **subset)  # max_pos_frac matters to case_control only
+    assert list(stale["strategy"]) == ["case_control"] and list(stale["status"]) == ["skipped"]
+    assert "--strategies case_control --sizes 500" in stale["error"].iloc[0]
+    assert len(fakes.models) == 4
 
-    stale = run.run_experiment(changed, **subset)
-    local, api = stale[stale["model"] != "tabpfn4"], stale[stale["model"] == "tabpfn4"]
-    assert len(local) == 4 and (local["status"] == "ok").all()  # their CIs changed: run again
-    assert list(api["status"]) == ["skipped"] and api["error"].iloc[0] == run.STALE
-    assert len(fakes.models) == 5 + 4
 
-    forced = run.run_experiment(changed, force=True, **subset)
-    assert set(forced["model"]) == {"prior", "lightgbm"}  # --force alone leaves API runs alone
-    named = run.run_experiment(changed, force=True, models=["tabpfn4"], **subset)
-    assert list(named["status"]) == ["ok"]  # named explicitly: it may spend again
-    state = ledger.latest(ledger.load_runs()).set_index("run_id")
-    assert state.loc[API_RUN, "status"] == "ok"
-    assert run.run_experiment(changed, **subset).empty
+def test_an_attempt_that_may_have_been_billed_is_never_bought_again_silently(
+    fakes: SimpleNamespace,
+    metered: None,
+    synthetic_config: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fakes.predict_error = TimeoutError(f"Prediction {PENDING_ID} did not reach a terminal state")
+    first = run.run_experiment(synthetic_config, **API_ONLY)
+    assert list(first["status"]) == ["error", "skipped"]  # the next API run was stopped
+    assert first["fit_seconds"].notna().iloc[0]  # its predict request may have gone out
+
+    fakes.predict_error = None
+    plan = run.run_experiment(synthetic_config, dry_run=True, **API_ONLY)
+    assert list(plan["action"]) == ["skip", "run"]
+    capsys.readouterr()
+    again = run.run_experiment(synthetic_config, **API_ONLY)
+    assert list(again["n_train"]) == [2000]  # the refusal is printed, never recorded
+    assert len(fakes.models) == 2  # one model per call: the n500 run was not built again
+    out = capsys.readouterr().out
+    assert "may have been billed (its predict request may have been sent)" in out
+    assert f'wait_for_predict("{PENDING_ID}")' in out
+    assert "--force --models tabpfn4 --tasks y_cls --strategies uniform --sizes 500" in out
+
+    bought = run.run_experiment(synthetic_config, force=True, sizes=[500], **API_ONLY)
+    assert list(bought["status"]) == ["ok"] and len(fakes.models) == 3  # named: bought again
+
+
+def test_a_skip_reason_is_printed_whole_though_runs_csv_clips_it() -> None:
+    reason = "x" * 2 * run.MAX_MESSAGE + " to buy it again: uv run advent run --force"
+    row = {"run_id": API_RUN, "status": "skipped", "error": run._clip(reason)}
+    assert len(row["error"]) == run.MAX_MESSAGE
+    assert run._progress(1, 1, row, reason).endswith("to buy it again: uv run advent run --force")
+    assert run._progress(1, 1, row).endswith("...")  # without the reason: the clipped cell
+
+
+def test_a_failed_fit_runs_again_because_nothing_was_billed(
+    fakes: SimpleNamespace, metered: None, synthetic_config: Path
+) -> None:
+    fakes.fit_error = ConnectionError("upload failed")
+    first = run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    assert list(first["status"]) == ["error"] and first["fit_seconds"].isna().all()
+    fakes.fit_error = None
+    again = run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    assert list(again["status"]) == ["ok"] and len(fakes.models) == 2
+
+
+def test_a_killed_attempt_runs_again_only_if_its_fit_never_finished(
+    fakes: SimpleNamespace, metered: None, synthetic_config: Path, results_dir: Path
+) -> None:
+    subset = {"sizes": [500], **API_ONLY}
+    fakes.fit_error = KeyboardInterrupt()  # stands in for a kill during the (free) fit
+    with pytest.raises(KeyboardInterrupt):
+        run.run_experiment(synthetic_config, **subset)
+    drop_last_row(results_dir)  # a killed process records no outcome: "started" stands
+    assert list(ledger.load_runs()["status"]) == ["started"]
+    fakes.fit_error = None
+    plan = run.run_experiment(synthetic_config, dry_run=True, **subset)
+    assert list(plan["action"]) == ["run"]  # its fit never finished: no request went out
+
+    fakes.predict_error = KeyboardInterrupt()  # a kill after the fit: the request may be out
+    with pytest.raises(KeyboardInterrupt):
+        run.run_experiment(synthetic_config, **subset)
+    drop_last_row(results_dir)
+    assert (results_dir / "pending" / f"{API_RUN}.json").exists()
+    plan = run.run_experiment(synthetic_config, dry_run=True, **subset)
+    assert list(plan["action"]) == ["skip"] and "may have been billed" in plan["reason"].iloc[0]
+
+
+def test_an_accepted_prediction_is_fetched_without_a_new_request(
+    fakes: SimpleNamespace,
+    metered: None,
+    api_key: None,
+    synthetic_config: Path,
+    results_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fakes.pending_error = KeyboardInterrupt()  # Ctrl-C while waiting for an accepted prediction
+    with pytest.raises(KeyboardInterrupt):
+        run.run_experiment(synthetic_config, **API_ONLY)
+    pending_file = results_dir / "pending" / f"{API_RUN}.json"
+    pending = json.loads(pending_file.read_text())
+    assert pending["prediction_id"] == PENDING_ID and pending["model_record"] == PENDING_RECORD
+    assert pending["row"]["fit_seconds"] is not None
+    assert datetime.fromisoformat(pending["predict_started_utc"]).utcoffset().total_seconds() == 0
+    attempt = ledger.load_runs().iloc[-1]
+    assert (attempt["status"], attempt["error"]) == ("error", "interrupted")
+
+    fakes.pending_error = None
+    fakes.test_rows = len(load_dataset("synth")[1])
+    plan = run.run_experiment(synthetic_config, dry_run=True, **API_ONLY)
+    assert list(plan["action"]) == ["resume", "run"] and plan["est_tokens"].iloc[0] == 0
+    second = run.run_experiment(synthetic_config, **API_ONLY)
+    assert list(second["status"]) == ["ok", "ok"]
+    assert fakes.resumed == [PENDING_RECORD]  # fetched by its record: no new predict request
+    resumed = second.iloc[0]
+    assert resumed["timestamp_utc"] == attempt["timestamp_utc"]  # the same attempt
+    assert resumed["fit_seconds"] == attempt["fit_seconds"] and pd.isna(resumed["error"])
+    # the wait it was sent with broke off: its wall-clock predict time is unknown, not the fetch
+    assert pd.isna(resumed["predict_seconds"]) and pd.isna(resumed["total_seconds"])
+    info = json.loads(resumed["model_info"])
+    assert info["resumed"] and info["prediction_id"] == PENDING_ID
+    assert info["predict_started_utc"] == pending["predict_started_utc"]
+    assert info["fetched_utc"] > info["predict_started_utc"]
+    assert not pending_file.exists()
+    assert run._stamp_of(API_RUN)["timestamp_utc"] == attempt["timestamp_utc"]
+    runs = ledger.load_runs()
+    assert (runs["status"] == "started").sum() == 2  # n500's first attempt and n2000
+    assert spent_tokens(runs) == 50_000 + 200_000  # the paid attempt counts once
+    assert "(fetched the prediction the server had accepted)" in capsys.readouterr().out
+
+
+def test_a_resume_needs_the_api_and_keeps_the_record_until_then(
+    fakes: SimpleNamespace,
+    metered: None,
+    synthetic_config: Path,
+    results_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    subset = {"sizes": [500], **API_ONLY}
+    fakes.pending_error = TimeoutError("poll timeout")
+    run.run_experiment(synthetic_config, **subset)
+    fakes.pending_error = None
+    pending_file = results_dir / "pending" / f"{API_RUN}.json"
+    rows = len(ledger.load_runs())
+
+    fakes.unavailable.add("tabpfn4")  # ADVENT_ALLOW_API is off: try again another time
+    capsys.readouterr()
+    assert run.run_experiment(synthetic_config, **subset).empty
+    out = capsys.readouterr().out
+    assert "skipped: fetching the prediction its attempt paid for costs no tokens" in out
+    fakes.unavailable.clear()
+    # ADVENT_ALLOW_API=1 but no key (`PRIOR_LABS_API_KEY= make run`): the same, never a failure
+    assert run.api_token() is None
+    assert run.run_experiment(synthetic_config, **subset).empty
+    assert "no API key (PRIOR_LABS_API_KEY in .env)" in capsys.readouterr().out
+    assert pending_file.exists() and not fakes.resumed and len(ledger.load_runs()) == rows
+
+    monkeypatch.setattr(run, "api_token", lambda: "fake-key-for-tests")
+    fakes.test_rows = len(load_dataset("synth")[1])
+    fetched = run.run_experiment(synthetic_config, **subset)
+    assert list(fetched["status"]) == ["ok"] and fakes.resumed == [PENDING_RECORD]
+
+
+def test_a_failed_fetch_keeps_the_record_unless_the_server_ended_the_prediction(
+    fakes: SimpleNamespace,
+    metered: None,
+    api_key: None,
+    synthetic_config: Path,
+    results_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class PredictionGoneError(RuntimeError):  # the name tabpfn-client gives it
+        pass
+
+    subset = {"sizes": [500], **API_ONLY}
+    fakes.pending_error = TimeoutError("poll timeout")
+    run.run_experiment(synthetic_config, **subset)
+    fakes.pending_error = None
+    pending_file = results_dir / "pending" / f"{API_RUN}.json"
+
+    fakes.resume_error, fakes.still_pending = TimeoutError("still running"), True
+    failed = run.run_experiment(synthetic_config, **subset)
+    assert list(failed["status"]) == ["error"] and pending_file.exists()  # the next call tries
+    assert "its record stays in results/pending/" in failed["error"].iloc[0]
+    # a failure before the client could load the record (no key, network): the client holds
+    # nothing, but the server was never asked, so the record stays
+    fakes.resume_error, fakes.still_pending = RuntimeError("No API key: set it in .env"), False
+    failed = run.run_experiment(synthetic_config, **subset)
+    assert list(failed["status"]) == ["error"] and pending_file.exists()
+    info = json.loads(failed["model_info"].iloc[0])  # the fake's info() has no id: the record's
+    assert info["prediction_id"] == PENDING_ID and info["resumed"] and not info["fetched_utc"]
+
+    # fetched, then a local failure (disk full) before the predictions were saved
+    fakes.resume_error, fakes.test_rows = None, len(load_dataset("synth")[1])
+    save = run._save_predictions
+
+    def full_disk(*args: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(run, "_save_predictions", full_disk)
+    failed = run.run_experiment(synthetic_config, **subset)
+    assert list(failed["status"]) == ["error"] and pending_file.exists()
+    assert json.loads(failed["model_info"].iloc[0])["fetched_utc"]
+    monkeypatch.setattr(run, "_save_predictions", save)
+    assert list(run.run_experiment(synthetic_config, dry_run=True, **subset)["action"]) == [
+        "resume"
+    ]
+
+    # only the server's word ends it: the prediction failed or is gone
+    fakes.resume_error = PredictionGoneError(f"The server does not have prediction {PENDING_ID}")
+    gone = run.run_experiment(synthetic_config, **subset)
+    assert list(gone["status"]) == ["error"] and not pending_file.exists()
+    assert "the server has no result left to fetch" in gone["error"].iloc[0]
+    plan = run.run_experiment(synthetic_config, dry_run=True, **subset)
+    assert list(plan["action"]) == ["skip"]  # may have been billed: only --force buys it again
+    assert "the server reported that its prediction failed or is gone" in plan["reason"].iloc[0]
+    assert len(fakes.resumed) == 4
+    runs = ledger.load_runs()
+    assert spent_tokens(runs) == 50_000  # every fetch belongs to the one paid attempt
+
+
+def test_a_process_killed_after_saving_its_predictions_is_recovered(
+    fakes: SimpleNamespace, metered: None, synthetic_config: Path, results_dir: Path
+) -> None:
+    fakes.boot_error = MemoryError("bootstrap")  # fails after the predictions were saved
+    first = run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    drop_last_row(results_dir)  # as if killed before the outcome was written
+    assert list(ledger.load_runs()["status"]) == ["started"]
+    fakes.boot_error = None
+    second = run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    assert list(second["status"]) == ["ok"] and len(fakes.models) == 1  # recovered, not bought
+    assert second["fit_seconds"].iloc[0] == first["fit_seconds"].iloc[0]  # from the stamp
+    assert second["timestamp_utc"].iloc[0] == first["timestamp_utc"].iloc[0]
+
+
+def test_force_recovers_saved_predictions_before_buying_again(
+    fakes: SimpleNamespace, metered: None, synthetic_config: Path
+) -> None:
+    fakes.boot_error = MemoryError("bootstrap")
+    run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    fakes.boot_error = None
+    forced = run.run_experiment(synthetic_config, force=True, sizes=[500], **API_ONLY)
+    assert list(forced["status"]) == ["ok"] and len(fakes.models) == 1
+
+
+def test_an_unfinished_attempt_under_other_settings_is_never_bought_again_silently(
+    fakes: SimpleNamespace,
+    metered: None,
+    synthetic_config: Path,
+    results_dir: Path,
+    tmp_path: Path,
+) -> None:
+    subset = {"sizes": [500], **API_ONLY}
+    one = edited(
+        synthetic_config,
+        tmp_path / "one.yaml",
+        lambda cfg: cfg["experiment"]["models"]["tabpfn4"].update(params={"n_estimators": 1}),
+    )
+    # 1. A wait that broke off, then other model parameters: as stale as a finished run
+    fakes.predict_error = TimeoutError("poll timeout")
+    run.run_experiment(synthetic_config, **subset)
+    fakes.predict_error = None
+    plan = run.run_experiment(one, dry_run=True, **subset)
+    assert list(plan["action"]) == ["skip"]
+    reason = plan["reason"].iloc[0]
+    assert "under other settings (the model's parameters or max_pos_frac changed)" in reason
+    assert "--force --models tabpfn4 --tasks y_cls --strategies uniform --sizes 500" in reason
+    skipped = run.run_experiment(one, **subset)
+    assert list(skipped["status"]) == ["skipped"] and len(fakes.models) == 1  # nothing built
+    # ... and back: still the attempt that may have been billed, still nothing bought
+    plan = run.run_experiment(synthetic_config, dry_run=True, **subset)
+    assert list(plan["action"]) == ["skip"] and "may have been billed" in plan["reason"].iloc[0]
+    # naming it buys it with the new settings
+    bought = run.run_experiment(one, force=True, **subset)
+    assert list(bought["status"]) == ["ok"] and len(fakes.models) == 2
+
+
+def test_saved_predictions_under_other_settings_are_never_bought_again_silently(
+    fakes: SimpleNamespace,
+    metered: None,
+    synthetic_config: Path,
+    results_dir: Path,
+    tmp_path: Path,
+) -> None:
+    subset = {"sizes": [500], **API_ONLY}
+    fakes.boot_error = MemoryError("bootstrap")  # predictions saved, then the process is killed
+    run.run_experiment(synthetic_config, **subset)
+    drop_last_row(results_dir)
+    fakes.boot_error = None
+    one = edited(
+        synthetic_config,
+        tmp_path / "one.yaml",
+        lambda cfg: cfg["experiment"]["models"]["tabpfn4"].update(params={"n_estimators": 1}),
+    )
+    assert list(run.run_experiment(one, dry_run=True, **subset)["action"]) == ["skip"]
+    assert list(run.run_experiment(synthetic_config, dry_run=True, **subset)["action"]) == [
+        "recover"
+    ]
+    assert len(fakes.models) == 1
+
+
+def test_a_prediction_the_server_reported_failed_offers_nothing_to_fetch(
+    fakes: SimpleNamespace, metered: None, synthetic_config: Path
+) -> None:
+    class PredictFailedError(RuntimeError):  # the name tabpfn-client gives it
+        pass
+
+    fakes.predict_error = PredictFailedError(f"Prediction {PENDING_ID} failed: worker crashed")
+    run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    fakes.predict_error = None
+    plan = run.run_experiment(synthetic_config, dry_run=True, sizes=[500], **API_ONLY)
+    reason = plan["reason"].iloc[0]
+    assert list(plan["action"]) == ["skip"] and "may have been billed" in reason
+    assert "the server reported that its prediction failed or is gone" in reason
+    assert "wait_for_predict" not in reason
+
+
+def test_the_fetch_hint_names_only_a_prediction_id(results_dir: Path) -> None:
+    fit = "0a1b2c3d-0000-4000-8000-000000000042"
+
+    def attempt(error: str, prediction_id: str | None = None) -> dict[str, Any]:
+        info = json.dumps({"prediction_id": prediction_id})
+        return {"run_id": API_RUN, "timestamp_utc": "t", "run_hash": "h", "error": error} | {
+            "model_info": info
+        }
+
+    not_found = (
+        f"FittedModelNotFoundError: Fitted model {fit} was not found on the server. "
+        f"(trace id {PENDING_ID.replace('1305', 'abcd')})"
+    )
+    assert run._prediction_id(attempt(not_found)) is None  # a fit's id, a trace's: never
+    for error in (
+        f"TimeoutError: Prediction {PENDING_ID} did not reach a terminal state",
+        f"RuntimeError: Polling prediction {PENDING_ID} failed 4 times in a row: 500",
+    ):
+        assert run._prediction_id(attempt(error)) == PENDING_ID
+    assert run._prediction_id(attempt(not_found, prediction_id=PENDING_ID)) == PENDING_ID
+
+
+@pytest.mark.parametrize("finished_first", [False, True])
+def test_a_prediction_the_server_keeps_under_other_settings_is_named_in_the_skip(
+    fakes: SimpleNamespace,
+    metered: None,
+    api_key: None,
+    synthetic_config: Path,
+    results_dir: Path,
+    tmp_path: Path,
+    finished_first: bool,
+) -> None:
+    subset = {"sizes": [500], **API_ONLY}
+
+    def estimators(n: int) -> Path:
+        return edited(
+            synthetic_config,
+            tmp_path / f"est{n}.yaml",
+            lambda cfg: cfg["experiment"]["models"]["tabpfn4"].update(params={"n_estimators": n}),
+        )
+
+    held_settings, other = estimators(1), estimators(2)
+    if finished_first:  # it finished under the default settings first
+        assert list(run.run_experiment(synthetic_config, **subset)["status"]) == ["ok"]
+    fakes.pending_error = TimeoutError("poll timeout")  # accepted, then the wait broke off
+    forced = run.run_experiment(held_settings, force=finished_first, **subset)
+    assert list(forced["status"]) == ["error"]
+    fakes.pending_error = None
+
+    plan = run.run_experiment(other, dry_run=True, **subset)
+    reason = plan["reason"].iloc[0]
+    assert list(plan["action"]) == ["skip"]
+    assert reason.startswith(
+        "finished earlier with other settings" if finished_first else "its attempt of"
+    )
+    assert f"its attempt of {forced['timestamp_utc'].iloc[0]} under other settings" in reason
+    assert "the server keeps its prediction for at least a day after it completes" in reason
+    assert "going back to those settings fetches it for free" in reason
+    assert "left no result" not in reason
+    assert "--force --models tabpfn4 --tasks y_cls --strategies uniform --sizes 500" in reason
+    skipped = run.run_experiment(other, **subset)
+    assert list(skipped["status"]) == ["skipped"]  # recorded, nothing built or bought
+
+    fakes.test_rows = len(load_dataset("synth")[1])
+    back = run.run_experiment(held_settings, **subset)  # back to its settings: fetched, free
+    assert list(back["status"]) == ["ok"] and fakes.resumed == [PENDING_RECORD]
+    assert len(fakes.models) == 1 + finished_first + 1  # the resume built one, bought nothing
+
+
+def test_a_tabpfn4_variant_is_a_series_of_its_own(
+    fakes: SimpleNamespace,
+    synthetic_config: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quotes: list[str] = []
+
+    def estimate(model: str, task_type: str, n_train: int, *rest: Any) -> int:
+        quotes.append(model)
+        return 10 * n_train if model.startswith("tabpfn") else 0
+
+    monkeypatch.setattr(run, "estimate_tokens", estimate)
+    monkeypatch.setattr(models_tabpfn, "remaining_tokens", lambda: None)
+    path = edited(
+        synthetic_config,
+        tmp_path / "variant.yaml",
+        lambda cfg: cfg["experiment"]["models"].update(
+            tabpfn4_1est={"params": {"n_estimators": 1}, "max_n": 500, "max_seeds": 1}
+        ),
+    )
+    subset = {"tasks": ["y_cls"], "strategies": ["uniform"], "sizes": [500]}
+    written = run.run_experiment(path, models=["tabpfn4", "tabpfn4_1est"], **subset)
+    assert list(written["run_id"]) == [API_RUN, "synth__y_cls__tabpfn4_1est__uniform__n500__s0"]
+    assert (written["status"] == "ok").all() and (written["backend"] == "api").all()
+    assert written["run_hash"].nunique() == 2  # 4 estimators against 1
+    assert [model.params for model in fakes.models] == [{}, {"n_estimators": 1}]
+    assert quotes == ["tabpfn4", "tabpfn4_1est"]  # both metered: quoted, budgeted, started
+    assert (ledger.load_runs()["status"] == "started").sum() == 2
+    assert plots.model_style("tabpfn4_1est")[0] == "TabPFN-4 (1est)"
+
+
+def test_a_run_billed_above_its_quote_stops_the_api_runs_of_the_call(
+    fakes: SimpleNamespace,
+    metered: None,
+    synthetic_config: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fakes.charge = 150_000  # three times the quote of 50,000
+    written = run.run_experiment(synthetic_config, **API_ONLY)
+    assert list(written["status"]) == ["ok", "skipped"]
+    assert written["error"].iloc[1] == (
+        f"stopped after {API_RUN} was billed 150,000 tokens against a quote of 50,000: check the "
+        "pricing, then run again"
+    )
+    assert len(fakes.models) == 1 and "[run] warning: stopped after" in capsys.readouterr().out
+
+
+def test_a_second_writer_is_refused(fakes: SimpleNamespace, synthetic_config: Path) -> None:
+    with ledger.writer_lock():  # another `advent run` on the same results
+        with pytest.raises(RuntimeError, match="Another `advent run`"):
+            run.run_experiment(synthetic_config, models=["prior"])
+        plan = run.run_experiment(synthetic_config, models=["prior"], dry_run=True)
+    assert len(plan) and not fakes.models  # a dry run writes nothing and needs no lock
+
+
+def test_runs_on_another_test_set_are_never_mixed(
+    fakes: SimpleNamespace,
+    synthetic_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    subset = {"models": ["prior"], "tasks": ["y_cls"], "strategies": ["uniform"]}
+    run.run_experiment(synthetic_config, **subset)
+    monkeypatch.setattr(run, "_file_sha256", lambda path: "f" * 64)  # re-prepared differently
+    with pytest.raises(RuntimeError, match="is not the one its runs on data_version"):
+        run.run_experiment(synthetic_config, **subset)
+    run.run_experiment(synthetic_config, dry_run=True, **subset)
+    assert "[dry-run] warning: the prepared test set" in capsys.readouterr().out
+
+
+def test_api_runs_warn_without_a_clean_commit(
+    fakes: SimpleNamespace,
+    metered: None,
+    synthetic_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(run, "git_commit", lambda: "nogit")
+    run._environment.cache_clear()
+    run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    assert "git commit" not in capsys.readouterr().out  # no key, API off: nothing is paid
+    monkeypatch.setenv("PRIOR_LABS_API_KEY", "fake-key-for-tests")  # the model is a fake
+    monkeypatch.setenv(models_tabpfn.ALLOW_ENV, "1")
+    run.run_experiment(synthetic_config, sizes=[2000], **API_ONLY)
+    assert "API runs will record git commit 'nogit'" in capsys.readouterr().out
 
 
 def test_a_failed_api_run_is_evaluated_from_its_saved_predictions(
@@ -655,6 +1240,30 @@ def test_dry_run_plans_without_running(
     assert "1,400,000 planned + 0 spent = 1,400,000 of a 2,000,000 budget" in out
 
 
+def test_dry_run_says_which_costs_are_unknown_and_what_is_unfinished(
+    fakes: SimpleNamespace,
+    synthetic_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = run.run_experiment(synthetic_config, dry_run=True, **API_ONLY)  # no API key: no quote
+    assert len(plan) == 2 and plan["est_tokens"].isna().all()
+    out = capsys.readouterr().out
+    assert "tokens: 0 planned + 0 spent" in out
+    assert "[dry-run] 2 API runs have no quote (no API key, or the quote failed)" in out
+
+    monkeypatch.setattr(run, "estimate_tokens", per_token(100))
+    monkeypatch.setattr(models_tabpfn, "remaining_tokens", lambda: None)
+    fakes.predict_error = TimeoutError("poll timeout")
+    run.run_experiment(synthetic_config, sizes=[500], **API_ONLY)
+    fakes.predict_error = None
+    capsys.readouterr()
+    run.run_experiment(synthetic_config, dry_run=True, **API_ONLY)
+    out = capsys.readouterr().out
+    assert "have no quote" not in out
+    assert "[dry-run] 1 unfinished or unmeasured API attempts count 50,000 tokens" in out
+
+
 def test_dry_run_marks_finished_runs_done(
     fakes: SimpleNamespace, synthetic_config: Path, results_dir: Path
 ) -> None:
@@ -688,7 +1297,9 @@ def test_unprepared_changed_or_outdated_dataset(
     synthetic_config: Path, results_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     missing = edited(synthetic_config, tmp_path / "missing.yaml", lambda c: c.update(name="none"))
-    with pytest.raises(FileNotFoundError, match=r"not prepared yet\. Run: advent data --config"):
+    with pytest.raises(
+        FileNotFoundError, match=r"not prepared yet\. Run: uv run advent data --config"
+    ):
         run.run_experiment(missing)
     changed = edited(
         synthetic_config, tmp_path / "changed.yaml", lambda c: c["dataset"].update(seed=9)

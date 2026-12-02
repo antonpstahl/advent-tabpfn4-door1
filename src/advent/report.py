@@ -2,27 +2,41 @@
 
 summary_table(runs, dataset, task) -> str
     Markdown table, model x n_train: main metric as mean ± sd over seeds (bootstrap CI for single
-    runs), fit + predict seconds, tokens, and the number of seeds. Other sampling strategies get
-    a table of their own (model x strategy at the sizes where they ran). A cell is bold only
-    where its interval clears every other one in its column (advent.plots.clear_best).
+    runs), fit + predict seconds, memory, tokens, and the number of seeds. Other sampling
+    strategies get a table of their own (model x strategy at the sizes where they ran). A cell
+    is bold only where it beats every other one in its column beyond the test-set noise: the
+    paired bootstrap of their difference excludes zero (both runs' replicates come from the
+    same resamples, results/bootstrap/); without replicates, where its interval clears every
+    other one (advent.plots.clear_best).
+paired_table(runs, dataset, task) -> str
+    Paired comparisons from the bootstrap replicates: TabPFN-4 against each other model at a
+    shared size, TabPFN-4 from each size to the next (from 100k on), and other sampling
+    strategies against uniform samples. Each row: the difference of the means and its 95 %
+    percentile interval over the shared resamples (test-set noise only, as the CIs).
+secondary_table(runs, dataset, task) -> str
+    The secondary metrics of uniform samples, mean over seeds: MAE and R² (regression); ROC-AUC,
+    log loss, Brier score and recall at 1 % FPR (classification).
 setup_section(runs) -> str
     Experimental setup generated from the runs: sizes, seeds, hardware, package versions, git
-    commit, how timings were measured.
+    commit, data checks and test-set checksum, how timings and memory were measured.
 write_report(readme_path=schema.README) -> Path
     Writes results/summary.md (one section per dataset/task, figures linked, setup section) and
-    replaces the README block between schema.README_MARKERS with the headline tables.
+    replaces the README block between schema.README_MARKERS with the headline tables and
+    figures (learning curve, positives in the training context).
 
 Runs are read as advent.ledger reads them (advent.plots.reported): the row that stands for each
 run, on the current version of its dataset. Tables use completed runs (status "ok"); failed,
 unfinished or skipped runs are listed with their reason in results/summary.md, and so are
-boosting runs that hit their round limit. Output is deterministic for a given runs.csv (no
-timestamps), so an unchanged report produces no diff.
+boosting runs that hit their round limit and runs without a wall-clock time (advent.plots.timed:
+fetched after their wait broke off; with the server's own predict time instead). Output is
+deterministic for a given runs.csv (no timestamps), so an unchanged report produces no diff.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -33,10 +47,14 @@ from .budget import spent_tokens
 from .plots import (
     BASELINES,
     FIGURES,
+    HERO,
     MAIN_STRATEGY,
+    METRIC_LABELS,
+    REFERENCE_SIZE,
     clear_best,
     completed,
     figure_path,
+    group_noun,
     human_count,
     human_seconds,
     metric_label,
@@ -48,10 +66,25 @@ from .plots import (
     strategy_order,
     summarize,
     task_info,
+    timed,
 )
-from .schema import HIGHER_IS_BETTER, README, README_MARKERS, RUNS_CSV, SUMMARY_MD
+from .schema import (
+    BOOTSTRAP_DIR,
+    HIGHER_IS_BETTER,
+    README,
+    README_MARKERS,
+    RUNS_CSV,
+    SUMMARY_MD,
+)
 
 NONE = "–"
+PAIRED_CI = 0.95
+SECONDARY = {
+    "regression": ("mae", "r2"),
+    "classification": ("roc_auc", "log_loss", "brier", "recall_at_1pct_fpr"),
+}
+PLUS = {"tabpfn4": "TabPFN-4-Plus", "tabpfn35": "TabPFN-3.5-Plus"}  # what the API serves
+README_FIGURES = ("learning_curve", "positives_in_context")
 
 
 def summary_table(runs: pd.DataFrame, dataset: str, task: str) -> str:
@@ -65,12 +98,14 @@ def summary_table(runs: pd.DataFrame, dataset: str, task: str) -> str:
         return "_No completed runs yet._\n"
     task_type, target, metric = task_info(sel)
     stats = summarize(sel)
+    replicates = _replicates(sel)
     direction = "higher" if HIGHER_IS_BETTER[metric] else "lower"
     legend = (
         "`mean ± sd` over seeds; `value [low, high]`: a single run with its bootstrap CI over the "
         "test set only (seed-to-seed variation not included); **bold**: best in its column, "
-        "only where its interval (min–max over seeds, or that CI) clears every other one; "
-        f"{NONE}: no completed run."
+        "only where it beats every other entry beyond the test-set noise (the paired bootstrap "
+        "of the difference excludes zero; without saved replicates: its interval, min–max over "
+        f"seeds or that CI, clears every other one); {NONE}: no completed run."
     )
     parts = []
     uniform = stats[stats["strategy"] == MAIN_STRATEGY]
@@ -78,26 +113,40 @@ def summary_table(runs: pd.DataFrame, dataset: str, task: str) -> str:
         sizes = sorted(uniform["n_train"].unique())
         header = ["Model", *(human_count(n) for n in sizes)]
         models = model_order(uniform["model"])
-        quality = _quality_rows(uniform, [(MAIN_STRATEGY, m) for m in models], sizes, metric)
+        keys = [(MAIN_STRATEGY, m) for m in models]
+        quality = _quality_rows(uniform, keys, sizes, metric, replicates)
         quality = [[model_label(m), *cells] for m, cells in zip(models, quality, strict=True)]
         if task_type == "classification":
             counts = positives_per_size(sel).get(MAIN_STRATEGY, pd.Series(dtype=float))
             counts = counts.reindex(sizes)
             cells = [f"{round(c):,}" if pd.notna(c) else NONE for c in counts]
             quality.append(["_positives in training_", *cells])
+            groups = positives_per_size(sel, "n_pos_groups").get(MAIN_STRATEGY)
+            if groups is not None and groups.notna().any():
+                cells = [f"{round(c):,}" if pd.notna(c) else NONE for c in groups.reindex(sizes)]
+                quality.append([f"_{group_noun(dataset)} with a positive_", *cells])
         cells = {(r.model, r.n_train): r for r in uniform.itertuples()}
         cost = [
             [model_label(m), *(_cost_cell(cells[m, n]) if (m, n) in cells else NONE for n in sizes)]
             for m in models
         ]
+        untimed = (
+            ""
+            if timed(sel[sel["strategy"] == MAIN_STRATEGY]).all()
+            else f" Time {NONE}: no run of the cell has a wall-clock time. Runs without one (API "
+            "runs fetched by a later `advent run` after their wait broke off; results/summary.md "
+            "lists the server's own time for them) are left out of the medians."
+        )
         parts += [
             f"**{metric_label(metric, target)}** on the fixed test set, {direction} is better, "
             f"uniform random training samples. {legend}",
             "",
             _table(header, quality),
             "",
-            "**Cost per run**: median wall-clock fit + predict time; tokens charged for API "
-            "models (≈: pre-run estimate, no measurement); n: completed seeds.",
+            "**Cost per run**: median wall-clock fit + predict time; memory the run added at "
+            "its peak (physical footprint on macOS; API models: the client side only); tokens "
+            "charged for API models (≈: pre-run estimate, no measurement); n: completed seeds."
+            + untimed,
             "",
             _table(header, cost),
             "",
@@ -111,7 +160,7 @@ def summary_table(runs: pd.DataFrame, dataset: str, task: str) -> str:
             for m in model_order(at["model"])
             for s in strategy_order(at.loc[at["model"] == m, "strategy"])
         ]
-        rows = _quality_rows(at, keys, sizes, metric)
+        rows = _quality_rows(at, keys, sizes, metric, replicates)
         rows = [
             [model_label(m), strategy_label(s), *cells]
             for (s, m), cells in zip(keys, rows, strict=True)
@@ -128,13 +177,22 @@ def summary_table(runs: pd.DataFrame, dataset: str, task: str) -> str:
 
 
 def _quality_rows(
-    stats: pd.DataFrame, keys: list[tuple[str, str]], sizes: list[int], metric: str
+    stats: pd.DataFrame,
+    keys: list[tuple[str, str]],
+    sizes: list[int],
+    metric: str,
+    replicates: dict[tuple[str, str, int], np.ndarray] | None = None,
 ) -> list[list[str]]:
     """Main-metric cells per (strategy, model) key and size; a clear winner in bold."""
     cells = {(r.strategy, r.model, r.n_train): r for r in stats.itertuples()}
     bold = set()
+    replicates = replicates or {}
     for _, group in stats.groupby("n_train"):
-        winner = clear_best(group, metric)
+        entries = [(r.strategy, r.model, int(r.n_train)) for r in group.itertuples()]
+        if replicates and all(entry in replicates for entry in entries):
+            winner = _paired_best(group, metric, replicates)
+        else:
+            winner = clear_best(group, metric)
         if winner is not None:
             bold.add((winner["strategy"], winner["model"], winner["n_train"]))
     rows = []
@@ -144,6 +202,154 @@ def _quality_rows(
             [_quality_cell(r, (strategy, model, r.n_train) in bold) if r else NONE for r in found]
         )
     return rows
+
+
+def _replicates(sel: pd.DataFrame) -> dict[tuple[str, str, int], np.ndarray]:
+    """Bootstrap replicates per (strategy, model, n_train), the mean over its seeds.
+
+    Only where every seed saved its replicates (results/bootstrap/<run_id>.npy) with the task's
+    most common eval_hash: the same bootstrap settings, so the same resamples for every run.
+    """
+    evals = sel["eval_hash"].dropna() if "eval_hash" in sel else pd.Series(dtype=str)
+    if sel.empty or evals.empty:
+        return {}
+    common = sorted(evals.mode())[0]
+    found: dict[tuple[str, str, int], np.ndarray] = {}
+    for (strategy, model, n_train), group in sel.groupby(["strategy", "model", "n_train"]):
+        vectors = []
+        for row in group.itertuples():
+            path = BOOTSTRAP_DIR / f"{row.run_id}.npy"
+            if row.eval_hash != common or not path.exists():
+                break
+            vectors.append(np.load(path).astype(np.float64))
+        else:
+            if vectors and len({v.size for v in vectors}) == 1:
+                with warnings.catch_warnings():  # a resample undefined for every seed stays NaN
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    found[(strategy, model, int(n_train))] = np.nanmean(np.vstack(vectors), axis=0)
+    return found
+
+
+def _paired_interval(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Percentile interval (PAIRED_CI) of a - b over the resamples where both are defined."""
+    diff = a - b
+    diff = diff[np.isfinite(diff)]
+    if diff.size == 0:
+        return float("nan"), float("nan")
+    low, high = np.quantile(diff, [(1 - PAIRED_CI) / 2, (1 + PAIRED_CI) / 2])
+    return float(low), float(high)
+
+
+def _paired_best(
+    group: pd.DataFrame, metric: str, replicates: dict[tuple[str, str, int], np.ndarray]
+) -> pd.Series | None:
+    """The row with the best mean if its paired difference to every other row excludes 0."""
+    group = group[np.isfinite(group["mean"].to_numpy(dtype=float))]
+    if len(group) < 2:
+        return None
+    higher = HIGHER_IS_BETTER[metric]
+    best = group.loc[group["mean"].idxmax() if higher else group["mean"].idxmin()]
+    mine = replicates[(best["strategy"], best["model"], int(best["n_train"]))]
+    for _, other in group.drop(index=best.name).iterrows():
+        theirs = replicates[(other["strategy"], other["model"], int(other["n_train"]))]
+        low, high = _paired_interval(mine, theirs)
+        if not (low > 0 if higher else high < 0):
+            return None
+    return best
+
+
+def paired_table(runs: pd.DataFrame, dataset: str, task: str) -> str:
+    """Paired comparisons of one dataset/task (module docstring); "" without replicates."""
+    sel = completed(runs, dataset, task)
+    if sel.empty:
+        return ""
+    replicates = _replicates(sel)
+    stats = summarize(sel).set_index(["strategy", "model", "n_train"])
+    _, target, metric = task_info(sel)
+    pairs = _comparisons(set(replicates))
+    rows = []
+    for (a, b), text in pairs:
+        if a not in stats.index or b not in stats.index:
+            continue
+        delta = stats.loc[a, "mean"] - stats.loc[b, "mean"]
+        low, high = _paired_interval(replicates[a], replicates[b])
+        if not np.isfinite(delta):
+            continue
+        better = (low > 0, high < 0) if HIGHER_IS_BETTER[metric] else (high < 0, low > 0)
+        verdict = "first" if better[0] else "second" if better[1] else "no (CI includes 0)"
+        interval = f"[{low:+.3g}, {high:+.3g}]" if np.isfinite(low) else NONE
+        rows.append([text, f"{delta:+.3g}", interval, verdict])
+    if not rows:
+        return ""
+    name = METRIC_LABELS[metric]
+    header = ["Comparison (first vs second)", f"Δ {name}", f"{PAIRED_CI:.0%} CI", "Better"]
+    direction = "higher" if HIGHER_IS_BETTER[metric] else "lower"
+    return "\n".join(
+        [
+            f"**Paired comparisons**: Δ = first − second, {metric_label(metric, target)} "
+            f"({direction} is better); means over the seeds both have. The interval comes from "
+            "the differences on the same test-set resamples (seed-to-seed variation not "
+            "included), so it is much narrower than two overlapping CIs suggest.",
+            "",
+            _table(header, rows, text_columns=1),
+            "",
+        ]
+    )
+
+
+def _comparisons(
+    available: set[tuple[str, str, int]],
+) -> list[tuple[tuple[tuple[str, str, int], tuple[str, str, int]], str]]:
+    """The pairs paired_table reports, among the entries with replicates."""
+    hero = sorted(n for s, m, n in available if s == MAIN_STRATEGY and m == HERO)
+    pairs = []
+    for n in hero:  # TabPFN-4 against every other model at the same size
+        for model in model_order(m for s, m, k in available if s == MAIN_STRATEGY and k == n):
+            if model != HERO and model not in BASELINES:
+                text = f"{model_label(HERO)} vs {model_label(model)} at {human_count(n)}"
+                pairs.append((((MAIN_STRATEGY, HERO, n), (MAIN_STRATEGY, model, n)), text))
+    steps = [n for n in hero if n >= REFERENCE_SIZE] or hero
+    for small, large in zip(steps[:-1], steps[1:], strict=True):  # what the next size buys
+        text = f"{model_label(HERO)}: {human_count(large)} vs {human_count(small)} rows"
+        pairs.append((((MAIN_STRATEGY, HERO, large), (MAIN_STRATEGY, HERO, small)), text))
+    for strategy, model, n in sorted(available):  # other samples against uniform ones
+        if strategy == MAIN_STRATEGY or model in BASELINES:
+            continue
+        uniform = sorted(k for s, m, k in available if s == MAIN_STRATEGY and m == model)
+        for k in dict.fromkeys([n, *uniform[-1:]]):
+            if k in uniform:
+                text = (
+                    f"{model_label(model)}: {strategy_label(strategy)} at {human_count(n)} vs "
+                    f"uniform random at {human_count(k)}"
+                )
+                pairs.append((((strategy, model, n), (MAIN_STRATEGY, model, k)), text))
+    return pairs
+
+
+def secondary_table(runs: pd.DataFrame, dataset: str, task: str) -> str:
+    """The secondary metrics of uniform samples (module docstring); "" without runs."""
+    sel = completed(runs, dataset, task)
+    sel = sel[sel["strategy"] == MAIN_STRATEGY]
+    if sel.empty:
+        return ""
+    task_type, target, _ = task_info(sel)
+    names = [name for name in SECONDARY[task_type] if name in sel]
+    means = sel.groupby(["model", "n_train"])[names].mean()
+    rows = []
+    for model in model_order(sel["model"]):
+        for n_train in sorted(sel.loc[sel["model"] == model, "n_train"].unique()):
+            values = means.loc[(model, n_train)]
+            cells = [f"{v:.3g}" if np.isfinite(v) else NONE for v in values.to_numpy(float)]
+            rows.append([model_label(model), human_count(n_train), *cells])
+    header = ["Model", "Training rows", *(metric_label(n, target) for n in names)]
+    return "\n".join(
+        [
+            "**Secondary metrics**, uniform random training samples, mean over seeds.",
+            "",
+            _table(header, rows, text_columns=2),
+            "",
+        ]
+    )
 
 
 def _decimals(value: float) -> int:
@@ -167,7 +373,10 @@ def _quality_cell(row, bold: bool) -> str:
 
 
 def _cost_cell(row) -> str:
-    parts = [human_seconds(row.seconds)] if np.isfinite(row.seconds) else []
+    parts = [human_seconds(row.seconds) if np.isfinite(row.seconds) else NONE]  # NONE: unknown
+    memory = getattr(row, "memory", np.nan)
+    if np.isfinite(memory):
+        parts.append(f"+{memory:.2g} GB")
     if row.tokens > 0:
         parts.append(f"{'' if row.measured else '≈'}{human_count(row.tokens)} tokens")
     parts.append(f"n={row.seeds}")
@@ -226,13 +435,26 @@ def setup_section(runs: pd.DataFrame) -> str:
         "",
         *_software(ok),
         "",
+        "### Data checks",
+        "",
+        *_data_checks(ok),
+        "",
         "### Measurement",
         "",
         "- **Timing**: wall-clock `time.perf_counter()` around fit and around predict, excluding "
         "data loading and sampling; the tables show the median of fit + predict over seeds. API "
-        "runs include upload, queueing and network time.",
-        "- **Memory**: peak resident memory of the process and its children, sampled every "
-        "0.1 s; peak GPU memory where CUDA is used.",
+        "runs include upload, queueing and network time; their `model_info` in runs.csv also "
+        "keeps the server's own timings (queue wait, transform, fit, predict). An API run whose "
+        "wait broke off and whose prediction a later `advent run` fetched has no wall-clock "
+        "predict time: tables and figures leave it out of the timings, and the server's own "
+        "time is listed for it instead.",
+        "- **Memory**: what a run added at its peak: the physical footprint (macOS; the "
+        "resident set size elsewhere) of the process and its children, sampled every 0.1 s "
+        "during fit and predict, minus its value when the fit started. All runs of a config "
+        "share one process, and a run can reuse memory that earlier runs freed and the "
+        "allocator kept, so this is a lower bound. For API models it is the client side only. "
+        "Peak GPU memory where CUDA is used. runs.csv also keeps the process's peak resident "
+        "set size, which includes the loaded data.",
         "- **Metrics**: every run of a task is scored on the same fixed test set, which lies "
         "after the training period; each test row is weighted by its inverse sampling "
         "probability. Single runs report a percentile bootstrap CI over the test set that "
@@ -302,11 +524,42 @@ def _hardware(ok: pd.DataFrame) -> list[str]:
     api = ok.loc[ok["backend"] == "api", "model"]
     if len(api):
         names = [model_label(m) for m in model_order(api)]
+        served = [PLUS[m] for m in model_order(api) if m in PLUS]
+        plus = f" (it serves the Plus variants: {_and(served)})" if served else ""
         lines.append(
-            f"- {_and(names)} ran on Prior Labs' servers through the API; the machine above only "
-            "sent the data, and the server hardware is not reported."
+            f"- {_and(names)} ran on Prior Labs' servers through the API{plus}; the machine "
+            "above only sent the data, and the server hardware is not reported."
         )
     return lines
+
+
+def _data_checks(ok: pd.DataFrame) -> list[str]:
+    """Per dataset: its leakage checks (from the prepared meta.json, where it is prepared) and
+    the sha256 of the test set its runs were scored on."""
+    from .plots import _prepared
+
+    lines = []
+    for dataset in sorted(ok["dataset"].dropna().unique()):
+        rows = ok[ok["dataset"] == dataset]
+        shas = rows["test_sha256"].dropna().value_counts() if "test_sha256" in rows else {}
+        meta = _prepared(dataset)
+        if meta is None:
+            checks = "not prepared on this machine"
+        elif meta.leakage_checks:
+            checks = ", ".join(
+                f"{name} {'passed' if _passed(result) else 'FAILED'}"
+                for name, result in sorted(meta.leakage_checks.items())
+            )
+        else:
+            checks = "none recorded"
+        listed = ", ".join(f"`{sha[:12]}` ({count} runs)" for sha, count in shas.items())
+        test = f"; test set sha256 {listed}" if listed else ""
+        lines.append(f"- {dataset}: leakage checks: {checks}{test}")
+    return lines
+
+
+def _passed(result: object) -> bool:
+    return bool(result.get("passed")) if isinstance(result, dict) else bool(result)
 
 
 def _and(names: list[str]) -> str:
@@ -414,6 +667,59 @@ def _was_capped(model_info: str) -> bool:
     return json.loads(model_info).get("capped") is True
 
 
+def _untimed(runs: pd.DataFrame, dataset: str, task: str) -> list[str]:
+    """Completed API runs fetched by a later call after their wait broke off (model_info
+    "resumed") that have no wall-clock time (`timed`), with the server's own time for their
+    prediction."""
+    sel = completed(runs, dataset, task)
+    sel = sel[~timed(sel) & sel["model_info"].map(_was_resumed)]
+    if sel.empty:
+        return []
+    ranks = {m: i for i, m in enumerate(model_order(sel["model"]))}
+    sel = sel.assign(rank=sel["model"].map(ranks))
+    listed = []
+    for row in sel.sort_values(["rank", "n_train", "strategy", "seed"]).itertuples():
+        sample = "" if row.strategy == MAIN_STRATEGY else f" ({strategy_label(row.strategy)})"
+        server = _server_predict_seconds(row.model_info)
+        took = human_seconds(server) if server is not None else "not reported"
+        listed.append(
+            f"{model_label(row.model)} at {human_count(row.n_train)}{sample}, seed "
+            f"{int(row.seed)}: {took}"
+        )
+    return [
+        "**Runs without a wall-clock time**: the wait for their prediction broke off and a "
+        "later `advent run` fetched it, so their predict time is unknown and the time columns "
+        "and the time panel of the Pareto figure leave them out. The server's own time for the "
+        "prediction (queue wait, test-set transform and predict; upload and network not "
+        "included): " + "; ".join(listed) + ".",
+        "",
+    ]
+
+
+def _info(model_info: object) -> dict:
+    """A runs.csv model_info cell as a dict ({} if it is empty or not a JSON object)."""
+    try:
+        info = json.loads(model_info) if isinstance(model_info, str) else {}
+    except ValueError:
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def _was_resumed(model_info: object) -> bool:
+    return _info(model_info).get("resumed") is True
+
+
+def _server_predict_seconds(model_info: object) -> float | None:
+    """The seconds the server reports for a run's prediction (model_info server_timings), or
+    None if it reports none."""
+    timings = _info(model_info).get("server_timings")
+    timings = timings.get("predict") if isinstance(timings, dict) else None
+    if not isinstance(timings, dict):
+        return None
+    values = [v for v in timings.values() if isinstance(v, int | float) and np.isfinite(v)]
+    return float(sum(values)) if values else None
+
+
 def _summary(runs: pd.DataFrame) -> str:
     parts = [
         "# Results",
@@ -426,9 +732,12 @@ def _summary(runs: pd.DataFrame) -> str:
         parts += ["_No runs yet._", ""]
     for dataset, task in tasks:
         parts += [f"## {dataset} · {task}", "", summary_table(runs, dataset, task)]
+        parts += [part for part in (paired_table(runs, dataset, task),) if part]
+        parts += [part for part in (secondary_table(runs, dataset, task),) if part]
         parts += _figures(dataset, task, SUMMARY_MD.parent)
         parts += _incomplete(runs, dataset, task)
         parts += _capped(runs, dataset, task)
+        parts += _untimed(runs, dataset, task)
     parts.append(setup_section(runs))
     return "\n".join(parts)
 
@@ -440,14 +749,17 @@ def _readme_block(runs: pd.DataFrame, base: Path) -> str:
     parts = []
     for dataset, task in tasks:
         parts += [f"### {dataset} · {task}", ""]
-        curve = figure_path(dataset, task, "learning_curve")
-        if curve.exists():
-            parts += [f"![{FIGURES['learning_curve']}]({_link(curve, base)})", ""]
+        for name in README_FIGURES:
+            path = figure_path(dataset, task, name)
+            if path.exists():
+                parts += [f"![{FIGURES[name]}]({_link(path, base)})", ""]
         parts.append(summary_table(runs, dataset, task))
     summary = _link(SUMMARY_MD, base)
     parts.append(
-        "All figures, the runs that failed or were skipped, and the experimental setup "
-        f"(hardware, timings, versions, tokens): [{summary}]({summary})."
+        "TabPFN-4 and TabPFN-3.5 ran through the Prior Labs API, which serves their Plus "
+        "variants. All figures, paired comparisons, secondary metrics, the runs that failed or "
+        "were skipped, and the experimental setup (hardware, timings, memory, versions, data "
+        f"checks, tokens): [{summary}]({summary})."
     )
     return "\n".join(parts)
 

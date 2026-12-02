@@ -7,34 +7,46 @@ nothing to plot). Only rows with status "ok" are used, as advent.ledger reads th
 row that stands for each run, on the current version of its dataset (`reported`). Seeds are
 aggregated per (model, strategy, n_train): mean with a min-max band; single runs show their
 bootstrap CI, as a whisker (never joined into the seed band). A title names a winner only if
-its interval clears the others (`clear_best`). All figures except `strategies` use uniform
-training samples.
+its interval clears the others (`clear_best`). learning_curve, positives_in_context,
+calibration and error_by_rarity use uniform training samples; pareto marks the other samples
+apart, and strategies compares them. A saved prediction counts only for the attempt that
+wrote it (its stamp, advent.schema.PRED_STAMP; files without a stamp count as before).
 
 learning_curve(runs, dataset, task)        main metric vs n_train (log x), one line per model,
-                                           marker at TabPFN-3.5's largest n_train
-positives_in_context(runs, dataset, task)  classification: positives seen in training vs n_train,
+                                           marker at TabPFN-3.5's largest n_train ("limit" only
+                                           where that is its API limit, PREVIOUS_LIMIT)
+positives_in_context(runs, dataset, task)  classification: positive rows, and the distinct groups
+                                           they come from (drives, days), in training vs n_train,
                                            with the main metric of TabPFN-4 (else the best
                                            model) in an aligned panel below; one y-scale per
                                            panel, never a twin axis
 pareto(runs, dataset, task)                main metric vs fit + predict seconds (and tokens if
-                                           metered)
-strategies(runs, dataset, task)            main metric per sampling strategy and size
+                                           metered); samples other than uniform random as open
+                                           diamonds, on the same front; runs without a
+                                           wall-clock time (`timed`: fetched after their wait
+                                           broke off) count in the token panel only
+strategies(runs, dataset, task)            main metric per sampling strategy and size; the title
+                                           compares strategies within one model only
 calibration(runs, dataset, task, run_ids=None)       reliability diagram from predictions
 error_by_rarity(runs, dataset, task, bucket_col, run_ids=None)
                                            error per frequency bucket of bucket_col in the test
                                            set (e.g. route_freq for flights), with paired
                                            cluster-bootstrap CIs
 make_all(runs=None) -> list[Path]          every applicable figure for every dataset/task;
-                                           runs=None reads runs.csv (advent.ledger.load_runs)
+                                           runs=None reads runs.csv (advent.ledger.load_runs);
+                                           calibration compares TabPFN-4 at 100k with its
+                                           largest run (PLAN 6.6); prints which runs had no
+                                           saved predictions for the figures that need them
 
-Shared with advent.report: reported, completed, task_info, summarize, clear_best,
-positives_per_size, FIGURES, figure_path and the label helpers. Colours, marks and text follow
-the dataviz reference palette on a white surface (GitHub shows README images on white in both
-themes); figures are byte-identical when redrawn.
+Shared with advent.report: reported, completed, task_info, timed, summarize, clear_best,
+positives_per_size, group_noun, calibration_runs, FIGURES, figure_path and the label helpers.
+Colours, marks and text follow the dataviz reference palette on a white surface (GitHub shows
+README images on white in both themes); figures are byte-identical when redrawn.
 """
 
 from __future__ import annotations
 
+import json
 import textwrap
 import zlib
 from collections.abc import Callable, Iterable, Sequence
@@ -62,6 +74,7 @@ from .schema import (
     FIGURES_DIR,
     HIGHER_IS_BETTER,
     MAIN_METRIC,
+    PRED_STAMP,
     PREDICTIONS_DIR,
     ROW_ID,
     TEST_FILE,
@@ -82,6 +95,7 @@ NEUTRAL = "#9c9c9c"  # the constant baseline
 # 3:1 contrast are backed by marker shapes, legends and the tables in results/summary.md.
 SLOTS = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
 HERO, PREVIOUS = "tabpfn4", "tabpfn35"
+PREVIOUS_LIMIT = 1_000_000  # TabPFN-3.5's training-row limit on the API
 BASELINES = ("prior",)
 MODELS = {  # name -> (label, colour, marker), in display order
     "tabpfn4": ("TabPFN-4", SLOTS[0], "o"),
@@ -98,6 +112,9 @@ STRATEGY_LABELS = {
     "recent": "most recent rows",
     "spread": "spread over groups",
 }
+STRATEGY_SHORT = {"case_control": "all pos.", "recent": "recent", "spread": "spread"}
+# What the groups of positives_in_context are, by the dataset's group (else cluster) column
+GROUP_NOUNS = {"serial_number": "drives", "flight_date": "days"}
 METRIC_LABELS = {
     "pr_auc": "PR-AUC",
     "roc_auc": "ROC-AUC",
@@ -176,6 +193,7 @@ BESIDE_FIRST = (
 MAIN_STRATEGY = "uniform"
 REFERENCE_SIZE = 100_000  # the "typical sample" error_by_rarity compares the largest run with
 RARITY_COLUMNS = ("route_freq",)  # test-set columns error_by_rarity can bucket by
+RARITY_LABELS = {"route_freq": "flights on the route in the training pool"}
 CALIBRATION_BINS = 10
 RARITY_BUCKETS = 5
 RARITY_BOOT = 500  # paired bootstrap resamples per bucket (error_by_rarity)
@@ -207,14 +225,24 @@ def completed(runs: pd.DataFrame, dataset: str, task: str) -> pd.DataFrame:
     return runs[(runs["status"] == "ok") & (runs["dataset"] == dataset) & (runs["task"] == task)]
 
 
-def positives_per_size(runs: pd.DataFrame) -> pd.Series:
+def positives_per_size(runs: pd.DataFrame, column: str = "n_pos_train") -> pd.Series:
     """Mean positives in the training samples per (strategy, n_train), over seeds.
 
     A sample depends on task, strategy, size and seed only, so every model of one seed saw the
-    same positives: each seed counts once, however many models ran it.
+    same positives: each seed counts once, however many models ran it. column "n_pos_groups"
+    counts the distinct groups (drives, days) the positive rows come from instead.
     """
-    samples = runs.dropna(subset=["n_pos_train"]).drop_duplicates(["strategy", "n_train", "seed"])
-    return samples.groupby(["strategy", "n_train"])["n_pos_train"].mean()
+    if column not in runs:
+        return pd.Series(dtype=float)
+    samples = runs.dropna(subset=[column]).drop_duplicates(["strategy", "n_train", "seed"])
+    return samples.groupby(["strategy", "n_train"])[column].mean()
+
+
+def group_noun(dataset: str) -> str:
+    """What n_pos_groups counts for a dataset: "drives", "days", or "groups"."""
+    meta = _prepared(dataset)
+    column = None if meta is None else meta.group_col or meta.cluster_col
+    return GROUP_NOUNS.get(column or "", "groups")
 
 
 def task_info(runs: pd.DataFrame) -> tuple[str, str, str]:
@@ -223,19 +251,30 @@ def task_info(runs: pd.DataFrame) -> tuple[str, str, str]:
     return first["task_type"], first["target"], MAIN_METRIC[first["task_type"]]
 
 
+def timed(runs: pd.DataFrame) -> pd.Series:
+    """Whether each run has a wall-clock fit + predict time. An API run fetched by a later
+    `advent run` after its wait broke off has none (advent.run: its predict time is unknown)."""
+    return (runs["fit_seconds"] + runs["predict_seconds"]).notna()
+
+
 def summarize(runs: pd.DataFrame) -> pd.DataFrame:
     """One row per (model, strategy, n_train) of completed runs.
 
     mean/sd/min/max of the main metric over seeds; low/high = min/max over seeds, or the
     bootstrap CI of a single run; n_pos = mean positives in training; seconds = median
-    fit + predict time (sampling excluded); tokens = median tokens (measured, else estimated);
-    measured = every run has a measured token count.
+    fit + predict time (sampling excluded) over the runs that have one (`timed`; NaN if none
+    has); tokens = median tokens (measured, else estimated); measured = every run has a
+    measured token count; memory = median GB the run added at its peak (mem_peak_gb -
+    mem_start_gb; API runs: the client side only).
     """
     actual = pd.to_numeric(runs["actual_tokens"], errors="coerce")
+    peak = pd.to_numeric(runs.get("mem_peak_gb", np.nan), errors="coerce")
+    start = pd.to_numeric(runs.get("mem_start_gb", np.nan), errors="coerce")
     frame = runs.assign(
         seconds=runs["fit_seconds"] + runs["predict_seconds"],
         tokens=actual.fillna(pd.to_numeric(runs["est_tokens"], errors="coerce")),
         measured=actual.notna(),
+        memory=peak - start,
     )
     stats = (
         frame.groupby(["model", "strategy", "n_train"], sort=True)
@@ -251,6 +290,7 @@ def summarize(runs: pd.DataFrame) -> pd.DataFrame:
             seconds=("seconds", "median"),
             tokens=("tokens", "median"),
             measured=("measured", "all"),
+            memory=("memory", "median"),
         )
         .reset_index()
     )
@@ -282,10 +322,17 @@ def clear_best(stats: pd.DataFrame, metric: str) -> pd.Series | None:
 # Labels
 # ---------------------------------------------------------------------------------------------
 def model_style(model: str) -> tuple[str, str, str]:
-    """(label, colour, marker); an unknown model gets one of the two spare slots by its name."""
+    """(label, colour, marker); an unknown model gets one of the two spare slots by its name.
+
+    A variant of a known model (tabpfn4_1est) is labelled after it ("TabPFN-4 (1est)").
+    """
     if model in MODELS:
         return MODELS[model]
-    return model, SLOTS[6 + zlib.crc32(model.encode()) % 2], "X"
+    colour = SLOTS[6 + zlib.crc32(model.encode()) % 2]
+    base = next((name for name in MODELS if model.startswith(f"{name}_")), None)
+    if base is not None:
+        return f"{MODELS[base][0]} ({model[len(base) + 1 :]})", colour, "X"
+    return model, colour, "X"
 
 
 def model_label(model: str) -> str:
@@ -612,8 +659,25 @@ def _prediction_path(run_id: str) -> Path:
     return PREDICTIONS_DIR / f"{run_id}.parquet"
 
 
+def _has_predictions(row: dict) -> bool:
+    """Whether the run's predictions file exists and was written by this row's attempt."""
+    path = _prediction_path(row["run_id"])
+    if not path.exists():
+        return False
+    try:
+        stamp = (pq.read_schema(path).metadata or {}).get(PRED_STAMP)
+    except (OSError, ValueError):
+        return False
+    if stamp is None:  # written before predictions carried a stamp
+        return True
+    stamp = json.loads(stamp)
+    return all(stamp.get(k) == row.get(k) for k in ("timestamp_utc", "run_hash"))
+
+
 def _with_predictions(runs: pd.DataFrame) -> pd.DataFrame:
-    return runs[[_prediction_path(r).exists() for r in runs["run_id"]]]
+    """The rows whose predictions are saved (a boolean mask: an empty frame keeps its columns)."""
+    keep = np.array([_has_predictions(row) for row in runs.to_dict("records")], dtype=bool)
+    return runs[keep]
 
 
 def _first_seed(runs: pd.DataFrame, model: str, n_train: int) -> pd.Series:
@@ -664,8 +728,10 @@ def learning_curve(runs: pd.DataFrame, dataset: str, task: str) -> Path | None:
         limit = curve.loc[curve["model"] == PREVIOUS, "n_train"].max()
         if limit < curve.loc[curve["model"] != PREVIOUS, "n_train"].max():
             ax.axvline(limit, color=INK_2, linewidth=1, linestyle=(0, (4, 3)), zorder=1)
+            # its API limit only where its largest run reached it, never a failed run's place
+            marker = "limit" if limit >= PREVIOUS_LIMIT else "largest run"
             ax.annotate(
-                f"{model_label(PREVIOUS)} limit",
+                f"{model_label(PREVIOUS)} {marker}",
                 (limit, 1),
                 xytext=(-5, -2),
                 xycoords=("data", "axes fraction"),
@@ -696,23 +762,43 @@ def positives_in_context(runs: pd.DataFrame, dataset: str, task: str) -> Path | 
     if uniform.empty:
         return None
     control = positives[positives["strategy"] == "case_control"]
+    groups = positives_per_size(sel, "n_pos_groups").rename("n_pos_groups")
+    groups = groups.get(MAIN_STRATEGY, pd.Series(dtype=float)).reindex(uniform["n_train"])
+    noun = group_noun(dataset)
     stats = summarize(sel).dropna(subset=["mean"])
     _, target, metric = task_info(sel)
     focus = _focus_model(stats[stats["strategy"] == MAIN_STRATEGY], metric)
     label, color, _ = model_style(focus)
     ends = uniform.iloc[[0, -1]].drop_duplicates()
-    counts = [
-        f"{round(r.n_pos_train):,} at {human_count(r.n_train)} rows" for r in ends.itertuples()
-    ]
+    counts = []
+    for r in ends.itertuples():
+        found = groups.get(r.n_train, np.nan)
+        source = f" from {round(found):,} {noun}" if pd.notna(found) else ""
+        counts.append(f"{round(r.n_pos_train):,} rows{source} at {human_count(r.n_train)}")
     title = f"Positives in the training context: {' → '.join(counts)}"
     note = (
         f"{METRIC_LABELS[metric]} line: mean over seeds; bands and whiskers: min–max over seeds, "
         "or a single run's bootstrap CI."
     )
+    if groups.notna().any():
+        note += (
+            f" Dashed: distinct {noun} with a positive row; rows of one of them are near-copies, "
+            "so they, not the rows, are the effective sample."
+        )
 
     with mpl.rc_context(STYLE):
         fig, (top, bottom) = _figure(6.2, nrows=2, sharex=True)
         top.plot(uniform["n_train"], uniform["n_pos_train"], color=INK_2, marker="o", clip_on=False)
+        if groups.notna().any():
+            top.plot(
+                groups.index,
+                groups.to_numpy(),
+                color=INK_2,
+                marker="s",
+                linestyle=(0, (4, 3)),
+                linewidth=1.2,
+                clip_on=False,
+            )
         peak = max(positives["n_pos_train"].max(), 1)
         top.set_yscale("symlog", linthresh=1, linscale=0.5)
         top.set_ylim(0, peak * 6)
@@ -721,7 +807,10 @@ def positives_in_context(runs: pd.DataFrame, dataset: str, task: str) -> Path | 
         top.yaxis.set_major_formatter(FuncFormatter(lambda v, _pos: human_count(v)))
         top.yaxis.set_minor_locator(NullLocator())
         top.set_ylabel("Positives (log scale)")
-        top.set_title("Positive rows in the training sample, mean over seeds")
+        heading = "Positive rows in the training sample"
+        if groups.notna().any():
+            heading += f" and the {noun} they come from (dashed)"
+        top.set_title(f"{heading}, mean over seeds")
 
         _draw_curve(
             bottom, focus, stats[(stats["strategy"] == MAIN_STRATEGY) & (stats["model"] == focus)]
@@ -772,30 +861,47 @@ def _pareto_front(cost: np.ndarray, quality: np.ndarray, higher: bool) -> np.nda
 def pareto(runs: pd.DataFrame, dataset: str, task: str) -> Path | None:
     """Main metric against fit + predict seconds (log x), and against tokens for API models.
 
-    One marker per (model, n_train) of uniform samples (mean metric, median cost), joined in
-    order of size and labelled with the size where there is room (TabPFN-4 first, then the
-    ends of the other lines). The grey step is the Pareto front: no cheaper run is better.
+    One marker per (model, strategy, n_train) (mean metric, median cost). Uniform samples are
+    joined in order of size and labelled with the size where there is room (TabPFN-4 first,
+    then the ends of the other lines); other samples (all positives + random negatives, ...)
+    are open diamonds labelled with size and strategy. The grey step is the Pareto front over
+    all of them: no cheaper run is better. Runs without a wall-clock time (`timed`) are left
+    out of the time panel and its medians; an API size none of whose runs has one is drawn in
+    the token panel only.
     """
     sel = completed(runs, dataset, task)
-    sel = sel[(sel["strategy"] == MAIN_STRATEGY) & ~sel["model"].isin(BASELINES)]
+    sel = sel[~sel["model"].isin(BASELINES)]
     points = summarize(sel).dropna(subset=["mean"])
-    points = points[points["seconds"] > 0]
+    points = points[(points["seconds"] > 0) | (points["tokens"] > 0)]
     if points.empty:
         return None
     _, target, metric = task_info(sel)
-    panels = [("seconds", "Fit + predict time per run (log scale)", TIME_TICKS, human_seconds)]
+    panels = []
+    if (points["seconds"] > 0).any():
+        time_axis = ("seconds", "Fit + predict time per run (log scale)", TIME_TICKS)
+        panels.append((*time_axis, human_seconds))
     if (points["tokens"] > 0).any():
         panels.append(("tokens", "Tokens per run (log scale)", SIZE_TICKS, human_count))
     models = model_order(points["model"])
     best = _best_row(points, metric)
+    sample = "" if best["strategy"] == MAIN_STRATEGY else f" ({strategy_label(best['strategy'])})"
+    seconds = float(best["seconds"])
     title = (
         f"Highest mean {METRIC_LABELS[metric]}: {model_label(best['model'])} at "
-        f"{human_count(best['n_train'])} rows, {_value(best['mean'], metric, target)} in "
-        f"{human_seconds(best['seconds'])} per run"
+        f"{human_count(best['n_train'])} rows{sample}, {_value(best['mean'], metric, target)}"
+        + (f" in {human_seconds(seconds)} per run" if np.isfinite(seconds) else "")
+    )
+    others = points["strategy"] != MAIN_STRATEGY
+    untimed = (
+        "; runs fetched after their wait broke off have no wall-clock time and are left out of "
+        "the time panel"
+        if not timed(sel).all()
+        else ""
     )
     note = (
         "Mean metric over seeds, median cost per run. Time: wall-clock fit + predict; API runs "
-        "include upload, queueing and network. Marker labels: training rows."
+        f"include upload, queueing and network{untimed}. Marker labels: training rows"
+        + ("; open diamonds: samples other than uniform random." if others.any() else ".")
     )
 
     with mpl.rc_context(STYLE):
@@ -817,25 +923,51 @@ def pareto(runs: pd.DataFrame, dataset: str, task: str) -> Path | None:
                 zorder=1,
             )
             for model in model_order(data["model"]):
-                own = data[data["model"] == model].sort_values("n_train")
+                mine = data[data["model"] == model]
+                own = mine[mine["strategy"] == MAIN_STRATEGY].sort_values("n_train")
                 _, color, marker = model_style(model)
-                ax.plot(
-                    own[column],
-                    own["mean"],
-                    color=color,
-                    marker=marker,
-                    markersize=7,
-                    linewidth=1,
-                    zorder=3,
-                )
-                shown = own if model == HERO else own.iloc[[0, -1]].drop_duplicates()
-                labels = zip(shown[column], shown["mean"], shown["n_train"], strict=True)
-                sizes += [(ax, x, y, human_count(n)) for x, y, n in labels]
+                if not own.empty:
+                    ax.plot(
+                        own[column],
+                        own["mean"],
+                        color=color,
+                        marker=marker,
+                        markersize=7,
+                        linewidth=1,
+                        zorder=3,
+                    )
+                    shown = own if model == HERO else own.iloc[[0, -1]].drop_duplicates()
+                    labels = zip(shown[column], shown["mean"], shown["n_train"], strict=True)
+                    sizes += [(ax, x, y, human_count(n)) for x, y, n in labels]
+                rest = mine[mine["strategy"] != MAIN_STRATEGY].sort_values("n_train")
+                if not rest.empty:
+                    ax.plot(
+                        rest[column],
+                        rest["mean"],
+                        markeredgecolor=color,
+                        markersize=7,
+                        zorder=3,
+                        **OPEN_DIAMOND,
+                    )
+                    sizes += [
+                        (ax, x, y, f"{human_count(n)} {STRATEGY_SHORT.get(s, s)}")
+                        for x, y, n, s in zip(
+                            rest[column],
+                            rest["mean"],
+                            rest["n_train"],
+                            rest["strategy"],
+                            strict=True,
+                        )
+                    ]
             _log_axis(ax, "x", data[column], ticks, fmt, pad=2.5)  # room for the size labels
             ax.margins(y=0.08)
             ax.set_xlabel(xlabel)
         axes[0].set_ylabel(metric_label(metric, target, direction=True))
         handles = _model_handles(models, linewidth=1, markersize=7)
+        if others.any():
+            handles.append(
+                Line2D([], [], markeredgecolor=INK_2, label="other samples", **OPEN_DIAMOND)
+            )
         handles.append(Line2D([], [], color=GRID, linewidth=6, label="Pareto front"))
         _finish(fig, title, _context(sel, dataset, task), handles, note)
         _place_labels(fig, sizes, BESIDE_FIRST, size=8.5, color=INK_2)
@@ -856,23 +988,31 @@ def strategies(runs: pd.DataFrame, dataset: str, task: str) -> Path | None:
     models = model_order(stats["model"])
     dodge = min(0.16, 0.7 / len(models))
     largest = stats[stats["n_train"] == sizes[-1]]
-    top = _best_row(largest, metric)
-    rivals = largest[(largest["strategy"] != top["strategy"]) | (largest.index == top.name)]
-    winner = clear_best(rivals, metric)  # other models with the same strategy do not compete
+    # Strategies are ranked within one model, so that no strategy takes credit for a model: the
+    # model that ran the most strategies at this size (the first in display order on a tie).
+    ran = largest.groupby("model")["strategy"].nunique()
+    judge = max(model_order(ran.index), key=lambda m: ran[m])
+    rivals = largest[largest["model"] == judge]
+    top = _best_row(rivals, metric)
+    winner = clear_best(rivals, metric)
     if winner is not None:
         title = (
             f"At {human_count(sizes[-1])} rows, “{strategy_label(winner['strategy'])}” scores "
-            f"best: {model_label(winner['model'])}, {METRIC_LABELS[metric]} "
+            f"best for {model_label(judge)}: {METRIC_LABELS[metric]} "
             f"{_value(winner['mean'], metric, target)}"
         )
-    else:
+    elif len(rivals) > 1:
         title = (
             f"At {human_count(sizes[-1])} rows, no sampling strategy is ahead beyond the noise "
-            f"(highest mean: “{strategy_label(top['strategy'])}”, {model_label(top['model'])})"
+            f"for {model_label(judge)} (highest mean: “{strategy_label(top['strategy'])}”)"
         )
+    else:
+        title = f"Sampling strategies at {human_count(sizes[-1])} rows"
     note = (
         "Dots: mean over seeds; whiskers: min–max over seeds, or a single run's bootstrap CI. "
-        f"{metric_label(metric, target, direction=True)}."
+        f"{metric_label(metric, target, direction=True)}. The title compares the strategies of "
+        f"{model_label(judge)}, the model that ran the most of them; other models are shown "
+        "for reference."
     )
     corrected = [strategy_label(s) for s in ("case_control", "spread") if s in names]
     if corrected:
@@ -934,7 +1074,11 @@ def calibration(
     """Reliability diagram (weighted, quantile bins of the predictions, log-log), with diagonal.
 
     Default runs: per model (baselines excluded) the uniform run with the largest n_train,
-    lowest seed. Bins without observed positives cannot be drawn on log axes and are left out.
+    lowest seed; make_all passes TabPFN-4 at 100k and at its largest size instead
+    (calibration_runs). Runs of one model at smaller sizes are drawn dashed with open markers.
+    Bins without observed positives cannot be drawn on log axes and are left out. The title
+    states the ECEs and names no winner: at a positive rate of 0.1 % they differ in the
+    fourth decimal, within the noise.
     """
     sel = completed(runs, dataset, task)
     if sel.empty or sel["task_type"].iloc[0] != "classification":
@@ -967,12 +1111,13 @@ def calibration(
     values = np.concatenate([[], *(np.r_[c["x"], c["y"]] for c in curves)])
     if values.size == 0:
         return None
-    best = min(curves, key=lambda c: c["ece"])
-    best_label = model_label(best["run"]["model"])
-    if len(curves) > 1:
-        title = f"Calibration: {best_label} is closest to the diagonal (ECE {best['ece']:.2g})"
+    names = [model_label(c["run"]["model"]) for c in curves]
+    eces = " and ".join(f"{c['ece']:.2g}" for c in curves)
+    sizes = " and ".join(human_count(c["run"]["n_train"]) for c in curves)
+    if len(set(names)) == 1:
+        title = f"Calibration of {names[0]} at {sizes} training rows (ECE {eces})"
     else:
-        title = f"Calibration of {best_label} (ECE {best['ece']:.2g})"
+        title = f"Calibration: {', '.join(names)} (ECE {eces})"
     note = (
         f"{CALIBRATION_BINS} quantile bins of the predictions, test weights applied. Dashed: "
         "perfect calibration. ECE: weighted mean |observed − predicted| over the bins."
@@ -983,12 +1128,25 @@ def calibration(
     with mpl.rc_context(STYLE):
         fig, (ax,) = _figure(5.4)
         handles = []
+        largest = {}
+        for curve in curves:
+            model = curve["run"]["model"]
+            largest[model] = max(largest.get(model, 0), curve["run"]["n_train"])
         for curve in curves:
             run = curve["run"]
             label, color, marker = model_style(run["model"])
             text = f"{label}, {human_count(run['n_train'])} rows, ECE {curve['ece']:.2g}"
+            smaller = run["n_train"] < largest[run["model"]]
             (line,) = ax.plot(
-                curve["x"], curve["y"], color=color, marker=marker, label=text, zorder=3
+                curve["x"],
+                curve["y"],
+                color=color,
+                marker=marker,
+                label=text,
+                zorder=3,
+                linestyle=(0, (4, 3)) if smaller else "-",
+                markerfacecolor=SURFACE if smaller else color,
+                markeredgecolor=color if smaller else SURFACE,
             )
             handles.append(line)
         _log_axis(ax, "x", values, PROBABILITY_TICKS, _percent)
@@ -1199,7 +1357,8 @@ def error_by_rarity(
         title = f"{name} by {bucket_col} bucket"
     unit = f"{meta.cluster_col} clusters" if meta.cluster_col else "test rows"
     note = (
-        f"Test rows split into quantile buckets of {bucket_col}; "
+        f"Test rows split into quantile buckets of {RARITY_LABELS.get(bucket_col, bucket_col)} "
+        f"({bucket_col}); "
         f"{metric_label(metric, target, direction=True)}, per bucket with the test weights, "
         f"mean over seeds. Whiskers: {RARITY_CI:.0%} bootstrap CIs resampling {unit}, the same "
         "resamples for every run. The title names a bucket only if the CI of its change, "
@@ -1247,7 +1406,8 @@ def error_by_rarity(
             ax.grid(axis="y", visible=False)
         axes[0].set_yticks(y, labels)
         axes[0].set_ylim(len(labels) - 0.5, -0.5)
-        axes[0].set_ylabel(f"{bucket_col}, quantile buckets (rarest on top)")
+        what = RARITY_LABELS.get(bucket_col, bucket_col)
+        axes[0].set_ylabel(f"{what} (quantile buckets, rarest on top)")
         handles = []
         if any(len(results[m]) > 1 for m in models):
             ring = {"linestyle": "none", "marker": "o", "markersize": 7}
@@ -1267,8 +1427,24 @@ def error_by_rarity(
         return _save(fig, dataset, task, "error_by_rarity")
 
 
+def calibration_runs(runs: pd.DataFrame, dataset: str, task: str) -> list[str] | None:
+    """PLAN 6.6: TabPFN-4 (lowest seed) at 100k rows (else its smallest size) and at its
+    largest size, if both saved their predictions; None otherwise (calibration's default)."""
+    pool = _uniform_models(completed(runs, dataset, task))
+    hero = pool[pool["model"] == HERO]
+    sizes = sorted(hero["n_train"].unique())
+    if len(sizes) < 2:
+        return None
+    small = REFERENCE_SIZE if REFERENCE_SIZE in sizes[:-1] else sizes[0]
+    return [_first_seed(hero, HERO, n)["run_id"] for n in (small, sizes[-1])]
+
+
 def make_all(runs: pd.DataFrame | None = None) -> list[Path]:
-    """Every applicable figure for every dataset/task with completed runs; returns PNG paths."""
+    """Every applicable figure for every dataset/task with completed runs; returns PNG paths.
+
+    Prints which runs lack saved predictions (results/predictions/ is not committed), since
+    calibration and error_by_rarity leave them out, or are not drawn at all without them.
+    """
     if runs is None:
         runs = ledger.load_runs()
     done = reported(runs)
@@ -1277,10 +1453,20 @@ def make_all(runs: pd.DataFrame | None = None) -> list[Path]:
     for dataset, task in sorted(set(zip(done["dataset"], done["task"], strict=True))):
         figures = [
             make(runs, dataset, task)
-            for make in (learning_curve, positives_in_context, pareto, strategies, calibration)
+            for make in (learning_curve, positives_in_context, pareto, strategies)
         ]
+        figures.append(calibration(runs, dataset, task, calibration_runs(runs, dataset, task)))
         bucket_col = rarity_column(dataset)
         if bucket_col is not None:
             figures.append(error_by_rarity(runs, dataset, task, bucket_col))
         paths += [path for path in figures if path is not None]
+        sel = completed(runs, dataset, task)
+        needed = sel[(sel["strategy"] == MAIN_STRATEGY) & ~sel["model"].isin(BASELINES)]
+        missing = len(needed) - len(_with_predictions(needed))
+        if missing:
+            print(
+                f"[plots] {dataset}/{task}: {missing} of {len(needed)} runs have no saved "
+                "predictions, so calibration and error_by_rarity leave them out (or are not "
+                "drawn): results/predictions/ is not committed"
+            )
     return paths

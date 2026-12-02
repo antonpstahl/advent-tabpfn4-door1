@@ -164,12 +164,14 @@ def test_make_all_draws_every_applicable_figure(results):
 
 def test_figures_carry_their_labels(results):
     curve = plots.learning_curve(results, "drives", "fails")
-    assert "TabPFN-3.5 limit" in svg_text(curve)
+    # TabPFN-3.5's 10k run failed: the marker says where its largest run is, not its limit
+    assert "TabPFN-3.5 largest run" in svg_text(curve)
+    assert "TabPFN-3.5 limit" not in svg_text(curve)
     assert "PR-AUC (higher is better)" in svg_text(curve)
     assert "Training rows (log scale)" in svg_text(curve)
     regression = plots.learning_curve(results, "flights", "delay")
     assert "RMSE, minutes (lower is better)" in svg_text(regression)
-    assert "TabPFN-3.5 limit" not in svg_text(regression)
+    assert "TabPFN-3.5" not in svg_text(regression)
     pareto = plots.pareto(results, "drives", "fails")
     assert "Tokens per run (log scale)" in svg_text(pareto)  # TabPFN runs have tokens
     assert "Constant baseline" not in svg_text(pareto)
@@ -380,3 +382,77 @@ def test_strategies_title_compares_strategies_not_models(results):
     text = " ".join(svg_text(path).split())
     assert "At 3k rows, “all positives + random negatives” scores" in text
     assert "ahead beyond the noise" not in text
+
+
+def text_of(png) -> str:
+    """The SVG's text with whitespace normalised (titles wrap)."""
+    return " ".join(svg_text(png).split())
+
+
+def test_the_tabpfn35_marker_says_limit_only_at_its_api_limit(results):
+    rows = [run_row("big", "fails", "tabpfn35", plots.PREVIOUS_LIMIT, 0, 0.3)]
+    rows += [run_row("big", "fails", "tabpfn4", n, 0, 0.35) for n in (1_000_000, 3_000_000)]
+    curve = plots.learning_curve(pd.DataFrame(rows), "big", "fails")
+    assert "TabPFN-3.5 limit" in svg_text(curve)
+
+
+def test_figures_survive_a_task_with_only_the_baseline_completed(results):
+    rows = [run_row("lone", "fails", "prior", n, 0, 0.01) for n in SIZES]
+    rows += [run_row("lone", "fails", "lightgbm", 1_000, 0, np.nan, status="error")]
+    paths = plots.make_all(pd.DataFrame(rows))  # no KeyError from an empty selection
+    assert {p.stem for p in paths} <= {"learning_curve", "positives_in_context"}
+    assert plots._with_predictions(pd.DataFrame(rows).iloc[:0]).columns.tolist() == RUN_COLUMNS
+
+
+def test_strategies_are_compared_within_one_model(results):
+    rows = [run_row("bb", "fails", "tabpfn4", 10_000, 0, 0.95)]  # uniform only, the best value
+    for strategy, value in (("uniform", 0.6), ("case_control", 0.8), ("recent", 0.5)):
+        row = run_row("bb", "fails", "lightgbm", 10_000, 0, value, strategy=strategy)
+        rows.append(row | {"metric_main_ci_low": value - 0.02, "metric_main_ci_high": value + 0.02})
+    text = text_of(plots.strategies(pd.DataFrame(rows), "bb", "fails"))
+    assert "“all positives + random negatives” scores best for LightGBM" in text
+    assert "“uniform random” scores best" not in text  # TabPFN-4's lead is not a strategy's
+
+
+def test_pareto_marks_other_samples_on_the_same_front(results):
+    text = text_of(plots.pareto(results, "drives", "fails"))
+    assert "other samples" in text and "open diamonds" in text
+
+
+def test_calibration_compares_tabpfn4_at_two_sizes_and_names_no_winner(results):
+    plots.make_all()
+    text = text_of(plots.figure_path("drives", "fails", "calibration"))
+    assert "Calibration of TabPFN-4 at 1k and 10k training rows" in text
+    assert "closest to the diagonal" not in text
+
+
+def test_error_by_rarity_says_what_its_buckets_count(results):
+    text = text_of(plots.error_by_rarity(results, "flights", "delay", "route_freq"))
+    assert "flights on the route in the training pool" in text
+
+
+def test_positives_in_context_counts_the_groups_behind_the_rows(results):
+    runs = results.assign(n_pos_groups=results["n_pos_train"] // 4)
+    text = text_of(plots.positives_in_context(runs, "drives", "fails"))
+    assert "Positives in the training context: 10 rows from 2 groups at 1k" in text
+    assert "Dashed: distinct groups" in text  # the note, whose lines the SVG keeps apart
+
+
+def test_make_all_says_which_runs_have_no_saved_predictions(results, capsys):
+    for path in plots.PREDICTIONS_DIR.glob("*tabpfn4*"):
+        path.unlink()
+    plots.make_all()
+    assert "runs have no saved predictions" in capsys.readouterr().out
+
+
+def test_predictions_of_another_attempt_do_not_count(results):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    row = results[(results["status"] == "ok") & (results["strategy"] == "uniform")].iloc[0]
+    path = plots._prediction_path(row["run_id"])
+    table = pq.read_table(path)
+    stamp = b'{"timestamp_utc": "another attempt", "run_hash": "x"}'
+    pq.write_table(table.replace_schema_metadata({plots.PRED_STAMP: stamp}), path)
+    assert row["run_id"] not in set(plots._with_predictions(results)["run_id"])
+    assert pa  # imported for the table above

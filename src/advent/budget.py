@@ -74,7 +74,9 @@ def quote_run(
     model_version, n_estimators = api.model_spec(model, params)
     per_request = rows_per_request(model_version, n_train, n_features)
     full, rest = divmod(n_test, per_request)
-    tokens = full * _quote(model_version, n_estimators, n_train, per_request, n_features)
+    tokens = 0
+    if full:  # only quote the requests that are sent: a failed quote would skip the run
+        tokens += full * _quote(model_version, n_estimators, n_train, per_request, n_features)
     if rest:
         tokens += _quote(model_version, n_estimators, n_train, rest, n_features)
     return tokens
@@ -111,17 +113,42 @@ def spent_tokens(runs: pd.DataFrame | None) -> int:
     ended before the outcome was recorded. Failed and unfinished attempts count on purpose,
     because their requests may still be charged.
     """
-    if runs is None or runs.empty or "status" not in runs:
+    used = _attempts(runs)
+    if used is None:
         return 0
-    used = runs[runs["status"].isin(ATTEMPT_STATUS)]
-    if "est_tokens" not in used:
-        return 0
-    if {"run_id", "timestamp_utc"} <= set(used.columns):
-        used = used.drop_duplicates(["run_id", "timestamp_utc"], keep="last")
     estimate = pd.to_numeric(used["est_tokens"], errors="coerce")
     if "actual_tokens" in used:
         estimate = pd.to_numeric(used["actual_tokens"], errors="coerce").fillna(estimate)
     return int(estimate.fillna(0).sum())
+
+
+def unmeasured(runs: pd.DataFrame | None) -> pd.DataFrame:
+    """The attempts spent_tokens counts at their estimate: metered, with no measured tokens.
+
+    Unfinished ("started") and failed attempts whose charge could not be measured. Some were
+    never billed (a process killed before its predict request), so the ledger may count more
+    than the account used; `advent budget` lists them next to the account's own usage.
+    """
+    used = _attempts(runs)
+    if used is None or "actual_tokens" not in used:
+        return pd.DataFrame(columns=["run_id", "timestamp_utc", "status", "est_tokens"])
+    estimate = pd.to_numeric(used["est_tokens"], errors="coerce").fillna(0)
+    actual = pd.to_numeric(used["actual_tokens"], errors="coerce")
+    rows = used[(estimate > 0) & actual.isna()]
+    columns = [c for c in ("run_id", "timestamp_utc", "status", "est_tokens") if c in rows]
+    return rows[columns].reset_index(drop=True)
+
+
+def _attempts(runs: pd.DataFrame | None) -> pd.DataFrame | None:
+    """One row per attempt that may have reached the API (its last row), or None."""
+    if runs is None or runs.empty or "status" not in runs:
+        return None
+    used = runs[runs["status"].isin(ATTEMPT_STATUS)]
+    if "est_tokens" not in used:
+        return None
+    if {"run_id", "timestamp_utc"} <= set(used.columns):
+        used = used.drop_duplicates(["run_id", "timestamp_utc"], keep="last")
+    return used
 
 
 def check_budget(

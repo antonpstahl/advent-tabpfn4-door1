@@ -103,7 +103,8 @@ def load_meta(name: str) -> DatasetMeta:
     path = dataset_dir(name) / META_FILE
     if not path.exists():
         raise FileNotFoundError(
-            f"Dataset {name!r} is not prepared yet. Run: advent data --config <its config>"
+            f"Dataset {name!r} is not prepared yet. Run: uv run advent data --config <its "
+            "config> (or make data)"
         )
     return DatasetMeta.load(path)
 

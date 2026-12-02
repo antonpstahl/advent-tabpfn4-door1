@@ -7,16 +7,34 @@ __pycache__/
 .ruff_cache/
 .ipynb_checkpoints/
 .DS_Store
+dist/
+build/
 
-# Secrets: the API key lives in .env (see .env.example)
+# Secrets: the API key lives in .env (see .env.example), and no variant of it is ever committed
 .env
+.env.*
+!.env.example
 
 # Data (downloaded and prepared by `make data`; checksums are in configs/checksums/).
 # Anchored to the root: an unanchored data/ would also ignore the code in src/advent/data/.
 /data/
+# a checksum file that an interrupted download was still recording
+/configs/checksums/*.tmp
 
-# Per-run test-set predictions are large; runs.csv and figures are committed
-results/predictions/
+# Per-run test-set predictions are large; runs.csv, figures and the bootstrap replicates
+# (results/bootstrap/, for paired comparisons) are committed
+/results/predictions/
+# Written while `advent run` works and never published: the writer lock, a half-written file,
+# a cut-off last line or a pre-migration backup of runs.csv, and the records of API
+# predictions still pending on the server (ids of the account's own requests)
+/results/runs.csv.*
+/results/pending/
+*.part
+*.part.npy
 
 # Outputs of the pipeline checks `make smoke` and `make quick`
-results/checks/
+/results/checks/
+
+# Screen recordings for the video stay out of the repository (large binaries)
+/video/*.mov
+/video/*.mp4

@@ -1,6 +1,9 @@
+import mmap
+import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 import numpy as np
@@ -34,6 +37,31 @@ def test_peak_memory_sees_a_short_lived_allocation():
     assert measured.peak_rss_gb - baseline.peak_rss_gb > 0.15
     assert measured.peak_vram_gb is None  # torch is not loaded
     assert not measured._thread.is_alive()
+
+
+def test_peak_memory_reports_what_the_block_added():
+    size = 200 * 2**20
+    with PeakMemory(interval=0.01) as measured:
+        # fresh pages straight from the system: memory that malloc kept from earlier tests
+        # would be reused without adding to the process
+        block = mmap.mmap(-1, size)
+        block.write(b"\x01" * size)  # written, so resident
+        time.sleep(0.2)
+        block.close()
+    assert measured.mem_start_gb > 0 and measured.peak_rss_gb > 0
+    assert measured.mem_peak_gb - measured.mem_start_gb > 0.15  # the run's own share
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the physical footprint is macOS only")
+def test_the_physical_footprint_is_read_on_macos():
+    footprint = hardware._phys_footprint(os.getpid())
+    assert isinstance(footprint, int) and footprint > 10 * 2**20  # this Python process
+    assert hardware._phys_footprint(2**30) is None  # no such process
+
+
+def test_the_physical_footprint_elsewhere_falls_back_to_none(monkeypatch):
+    monkeypatch.setattr(hardware.sys, "platform", "linux")
+    assert hardware._phys_footprint(os.getpid()) is None  # PeakMemory then uses the RSS
 
 
 git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

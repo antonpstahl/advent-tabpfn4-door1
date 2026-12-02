@@ -19,12 +19,15 @@ Schema (configs/*.yaml are complete examples):
       strategy_sizes:              # optional: run non-uniform strategies only at these sizes
         case_control: [100000, 1000000]
       max_pos_frac: 0.5            # case_control: maximum share of positives, in (0, 1]
-      bootstrap: {n_boot: 1000, alpha: 0.05}   # the defaults
+      bootstrap: {n_boot: 1000, alpha: 0.05}   # the defaults; a change scores the saved
+                                   # predictions again (advent.run eval_hash), never re-runs
       models:                      # model name -> options (all optional)
         prior: {}
         lightgbm: {params: {}}
         tabpfn4:
           params: {}               # passed to the model; TabPFN models take TABPFN_PARAMS only
+                                   # (tabpfn4_<variant>, e.g. tabpfn4_1est with n_estimators 1,
+                                   # is a second series of the same model with its own runs)
           max_n: 10000000          # skip larger sizes
           max_seeds: 1             # cap the number of seeds per size
           sizes: {10000: 3, full: 1}   # only these sizes, with this model's own seeds; a list
@@ -33,7 +36,8 @@ Schema (configs/*.yaml are complete examples):
           strategy_sizes:          # replaces experiment.strategy_sizes for this model
             case_control: [100000]
     budget:                        # Prior Labs API tokens (metered models only)
-      max_tokens_per_run: 10000000 # whole numbers or null (no limit): 38_000_000, never 38e6
+      max_tokens_per_run: 2600000  # whole numbers or null (no limit): 38_000_000, never 38e6;
+                                   # a fresh quote above it is refused before anything is bought
       max_tokens_total: 35000000
 
 Size keys in strategy_sizes and in a model's sizes must be keys of experiment.sizes. Unknown keys

@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from advent import ledger
-from advent.budget import spent_tokens
+from advent.budget import spent_tokens, unmeasured
 from advent.schema import RUN_COLUMNS
 
 
@@ -44,14 +44,79 @@ def test_runs_csv_round_trip(results_dir: Path) -> None:
     assert pd.isna(b["rmse"]) and b["actual_tokens"] == 7 and pd.isna(b["error"])
 
 
-def test_append_refuses_a_file_with_another_header(results_dir: Path) -> None:
+def test_append_refuses_a_file_with_unknown_columns(results_dir: Path) -> None:
     path = results_dir / "runs.csv"
-    path.write_text("run_id,status\nold,ok\n")
-    with pytest.raises(RuntimeError, match="missing"):
+    path.write_text("run_id,accuracy\nold,0.9\n")
+    with pytest.raises(RuntimeError, match="accuracy") as refused:
         ledger.append_run({"run_id": "new", "status": "ok"})
-    assert path.read_text() == "run_id,status\nold,ok\n"
+    assert "move the file away" not in str(refused.value)  # that would re-bill every paid run
+    assert "token ledger" in str(refused.value)
+    assert path.read_text() == "run_id,accuracy\nold,0.9\n"
     with pytest.raises(RuntimeError, match="RUN_COLUMNS"):
         ledger.load_runs()
+
+
+def test_an_older_layout_is_read_and_migrated_with_a_backup(results_dir: Path) -> None:
+    """A ledger written before columns were added keeps its rows: never moved away."""
+    path = results_dir / "runs.csv"
+    old = [c for c in RUN_COLUMNS if c not in ("eval_hash", "test_sha256", "mem_peak_gb")]
+    lines = [",".join(old), ",".join("a" if c == "run_id" else "" for c in old)]
+    paid = dict.fromkeys(old, "") | {"run_id": "paid", "status": "ok", "est_tokens": "2400000"}
+    lines.append(",".join(paid[c] for c in old))
+    path.write_text("\n".join(lines) + "\n")
+
+    runs = ledger.load_runs()  # read as it is, the new columns empty
+    assert list(runs.columns) == RUN_COLUMNS and list(runs["run_id"]) == ["a", "paid"]
+    assert runs["eval_hash"].isna().all() and runs.loc[1, "est_tokens"] == 2_400_000
+    assert spent_tokens(runs) == 2_400_000
+
+    ledger.append_run({"run_id": "new", "status": "ok", "eval_hash": "e1"})
+    assert path.read_text().splitlines()[0] == ",".join(RUN_COLUMNS)
+    backups = list(results_dir.glob("runs.csv.bak-*"))
+    assert len(backups) == 1 and backups[0].read_text() == "\n".join(lines) + "\n"
+    runs = ledger.load_runs()
+    assert list(runs["run_id"]) == ["a", "paid", "new"] and runs["eval_hash"].iloc[2] == "e1"
+    assert spent_tokens(runs) == 2_400_000
+
+
+def test_a_cut_off_last_line_is_ignored_then_moved_aside(
+    results_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = results_dir / "runs.csv"
+    ledger.append_run({"run_id": "paid", "status": "ok", "est_tokens": 2_400_000})
+    whole = path.read_text()
+    path.write_text(whole + "half,2026-12-0")  # a power loss during the next write
+
+    assert list(ledger.load_runs()["run_id"]) == ["paid"]  # the partial line is left out
+    assert "cut off" in capsys.readouterr().err
+    ledger.append_run({"run_id": "next", "status": "ok"})
+    assert list(ledger.load_runs()["run_id"]) == ["paid", "next"]  # never glued together
+    (torn,) = results_dir.glob("runs.csv.torn-*")
+    assert torn.read_text() == "half,2026-12-0"
+
+    path.write_text("run_id,timest")  # even the first write was cut off
+    assert ledger.load_runs().empty
+    ledger.append_run({"run_id": "fresh", "status": "ok"})
+    assert list(ledger.load_runs()["run_id"]) == ["fresh"]
+
+
+def test_a_broken_line_is_reported_with_advice_not_to_delete_rows(results_dir: Path) -> None:
+    ledger.append_run({"run_id": "a", "status": "ok"})
+    with (results_dir / "runs.csv").open("a") as handle:
+        handle.write("x," * (len(RUN_COLUMNS) + 3) + "\n")
+    with pytest.raises(RuntimeError, match="keep every other row"):
+        ledger.load_runs()
+
+
+def test_only_one_writer_holds_the_lock(results_dir: Path) -> None:
+    with (
+        ledger.writer_lock(),
+        pytest.raises(RuntimeError, match="Another `advent run`"),
+        ledger.writer_lock(),
+    ):
+        pass
+    with ledger.writer_lock():  # released when the block ends
+        pass
 
 
 def test_append_rejects_unknown_columns(results_dir: Path) -> None:
@@ -123,3 +188,5 @@ def test_spent_tokens_counts_each_attempt_once() -> None:
         ]
     )
     assert spent_tokens(runs) == 90 + 200 + 280 + 0
+    # counted at their estimate, without a measurement: listed by `advent budget`
+    assert list(unmeasured(runs)["run_id"]) == ["b"]

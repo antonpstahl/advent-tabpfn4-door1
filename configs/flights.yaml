@@ -1,6 +1,7 @@
-# US domestic flights (BTS Reporting Carrier On-Time Performance): learning curves from 10k rows
-# to TabPFN-4's maximum context of 10M rows, for arrival delay (regression) and cancellation
-# (rare event: 1.4 % of the train pool, 1.5 % of the test month).
+# US domestic flights (BTS Reporting Carrier On-Time Performance), each predicted 2 hours before
+# its scheduled departure: learning curves from 10k rows to TabPFN-4's maximum context of 10M
+# rows, for arrival delay (regression) and cancellation (rare event: 1.4 % of the train pool,
+# 1.5 % of the test month).
 name: flights
 
 dataset:
@@ -22,6 +23,11 @@ dataset:
   # task pool is 9.83M: cancelled and diverted flights have no arrival delay.
   max_train_pool_rows: 10000000
   sample_seed: 0
+  # Nowcast: every flight is predicted 2 hours before its scheduled departure, adding 16
+  # features on the state of its origin airport then: other flights' departures and arrivals
+  # scheduled in the 3 hours before that cutoff (advent.data.bts). Without this block only the
+  # 19 schedule features remain, on which LightGBM barely beats the constant (prototype, 1M).
+  nowcast: {lead_minutes: 120, window_minutes: 180}
 
 tasks:
   - {name: arr_delay, type: regression, target: arr_delay_min}
@@ -42,10 +48,11 @@ experiment:
   models:
     prior: {}       # training mean / prevalence: the floor every model must beat
     lightgbm: {}    # strong, honest baseline on every size including full
-    # PLAN 3 "Default + kurzes Tuning": 12 random-search candidates from a search space fixed in
-    # advance (advent.models._search_space), ranked on a holdout of whole flight days, then
-    # refit on the whole sample. Up to 1M rows: 13 fits per run.
-    lightgbm_tuned: {max_n: 1000000}
+    # 12 random-search candidates from a search space fixed in advance
+    # (advent.models._search_space), ranked on a holdout of whole flight days, then refit on the
+    # whole sample: 13 fits per run. On every size, so that TabPFN-4 meets a tuned baseline at
+    # 3M and 10M too (on Backblaze the default at 10M scored below the tuned model at 1M).
+    lightgbm_tuned: {}
     # Metered API runs, one paid run per seed. Seeds as budgeted in PLAN 4a: 3 up to 100k, 2 at
     # 300k, 1 above; about 8.4M tokens per task by its cost table.
     tabpfn4:
@@ -57,7 +64,9 @@ experiment:
       sizes: {10000: 1, 100000: 1, 1000000: 1}
 
 budget:
-  max_tokens_per_run: null
+  # Just above the largest fresh quote (2,406,881 on 2026-12-01): a price change or a typo that
+  # makes a run dearer is refused before it is bought (budget is not part of run_hash).
+  max_tokens_per_run: 2_600_000
   # Overall API cap below the 40M allowance. The API runs of this config and backblaze.yaml
   # need ~33M by PLAN 4a's cost table (~21.8M here), leaving ~5M for retries and `make quick`.
   max_tokens_total: 38000000

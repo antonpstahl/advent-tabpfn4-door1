@@ -87,8 +87,8 @@ from ..schema import (
     TRAIN_POOL_FILE,
     DatasetMeta,
 )
-from .common import download as fetch
 from .common import LeakageError, extract, verify_or_record
+from .common import download as fetch
 
 PREP_VERSION = 1  # bump when prepare writes different data for the same params
 ARCHIVE_URL = "https://f001.backblazeb2.com/file/Backblaze-Hard-Drive-Data/data_Q{q}_{year}.zip"

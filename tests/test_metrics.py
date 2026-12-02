@@ -5,6 +5,7 @@ from sklearn import metrics as skm
 from advent.metrics import (
     PROBA_CLIP,
     bootstrap_ci,
+    bootstrap_interval,
     bootstrap_samples,
     compute_metrics,
     prior_correction,
@@ -214,3 +215,19 @@ def test_bootstrap_samples_mark_undefined_resamples_nan():
     assert np.isnan(samples).any() and (samples[~np.isnan(samples)] == 1.0).all()
     with pytest.raises(ValueError, match="at least one"):
         bootstrap_samples("classification", "pr_auc", y, [])
+
+
+def test_bootstrap_interval_returns_the_ci_and_the_replicates_behind_it():
+    y, p, groups = clustered("classification")
+    low, high, samples = bootstrap_interval(
+        "classification", "pr_auc", y, p, groups=groups, n_boot=200, alpha=0.1, seed=3
+    )
+    assert (low, high) == bootstrap_ci(
+        "classification", "pr_auc", y, p, groups=groups, n_boot=200, alpha=0.1, seed=3
+    )
+    expected = bootstrap_samples(
+        "classification", "pr_auc", y, [p], groups=groups, n_boot=200, seed=3
+    )
+    np.testing.assert_array_equal(samples, expected[0])  # saved per run: paired comparisons
+    with pytest.raises(ValueError, match="alpha"):
+        bootstrap_interval("classification", "pr_auc", y, p, alpha=1.5)

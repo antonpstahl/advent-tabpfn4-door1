@@ -37,7 +37,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..config import ConfigError
-from .common import LeakageError
 from ..schema import (
     CATEGORIES_FILE,
     META_FILE,
@@ -47,6 +46,7 @@ from ..schema import (
     TRAIN_POOL_FILE,
     DatasetMeta,
 )
+from .common import LeakageError
 
 PREP_VERSION = 1  # bump when prepare writes different data for the same params
 DEFAULTS: dict[str, Any] = {

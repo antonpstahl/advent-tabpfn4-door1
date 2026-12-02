@@ -54,13 +54,13 @@ report: ## Write results/summary.md and the results table in README.md
 
 all: data run plots report ## Everything: download, prepare, all runs, figures, report
 
-quick: ## Real-data check on one month of flights, a few minutes on a laptop
+quick: ## Real-data check: flights of Nov 2025 (train) and Dec 2025 (test), a few minutes
 	$(call check,$(QUICK_CONFIG))
 
 smoke: ## Offline check on synthetic data, about a minute; never calls the API
 	$(call check,$(SMOKE_CONFIG),$(OFFLINE))
 
-dry-run: ## Show the planned runs of CONFIGS with token estimates; runs nothing
+dry-run: ## Planned runs of CONFIGS with free token quotes (needs the data and the key)
 	$(call each,$(ADVENT) run --dry-run)
 
 budget: ## Tokens spent so far and what is left of the budgets of CONFIGS

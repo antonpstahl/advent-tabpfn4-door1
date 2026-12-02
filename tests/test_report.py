@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -150,7 +152,8 @@ def test_summary_table_reports_seeds_cis_cost_and_positives(results):
     assert "| TabPFN-4 | **0.340 ± 0.010** | **0.450 [0.430, 0.470]** |" in table
     assert "| LightGBM | 0.310 ± 0.010 | 0.400 [0.380, 0.420] |" in table
     assert "| _positives in training_ | 12 | 100 |" in table
-    assert "| TabPFN-4 | 12k tokens · n=3 | ≈2.4M tokens · n=1 |" in table  # ≈: estimate only
+    # ≈: estimate only; –: no run of the cell has a wall-clock time (here: none recorded)
+    assert "| TabPFN-4 | – · 12k tokens · n=3 | – · ≈2.4M tokens · n=1 |" in table
     assert "| LightGBM | 2 s · n=3 | 20 s · n=1 |" in table  # median of 1, 2 and 3 s
     assert "| TabPFN-3.5 |" not in "\n".join(table)  # its only run failed
 
@@ -273,3 +276,113 @@ def test_summary_lists_capped_boosting_and_hides_older_dataset_versions(results,
     assert "16 runs on an earlier version of their dataset are not shown" in (
         report.setup_section(runs)
     )
+
+
+def test_a_run_fetched_after_its_wait_broke_off_has_no_wall_clock_time(results, readme):
+    timings = {"predict_queue_wait_s": 600.0, "test_set_transform_s": 300.0, "predict_s": 3000.0}
+    info = {"resumed": True, "server_timings": {"fit": None, "predict": timings}}
+    common = {"est_tokens": 2_400_000, "n_pos_train": 100, "model_info": json.dumps(info)}
+    fetched = run_row("delay", "tabpfn4", 10_000, 0, 39.5, fit_seconds=120.0, **common)
+    timed = run_row("delay", "tabpfn4", 1_000, 0, 41.0, **seconds(10.0), est_tokens=12_000)
+    for row in (fetched, timed):
+        ledger.append_run(row)
+    runs = ledger.load_runs()
+    table = report.summary_table(runs, "drives", "delay")
+    assert "| TabPFN-4 | 10 s · ≈12k tokens · n=1 | – · ≈2.4M tokens · n=1 |" in table.splitlines()
+    assert "Time –: no run of the cell has a wall-clock time" in table
+    report.write_report(readme)
+    summary = report.SUMMARY_MD.read_text()
+    assert "**Runs without a wall-clock time**" in summary
+    assert "): TabPFN-4 at 10k, seed 0: 1.08 h.\n" in summary  # 600 + 300 + 3000 s on the server
+    assert report._untimed(runs, "drives", "fails") == []  # no time recorded, but not resumed
+    # the Pareto figure draws it in the token panel only, and its title names no time for it
+    pareto = plots.pareto(runs, "drives", "delay")
+    text = " ".join(pareto.with_suffix(".svg").read_text().split())
+    assert "TabPFN-4 at 10k rows, 39.5 minutes" in text and "nan" not in text
+    assert "have no wall-clock time and are left out of the time panel" in text
+
+
+# ---------------------------------------------------------------------------------------------
+# Paired comparisons, secondary metrics, memory, data checks
+# ---------------------------------------------------------------------------------------------
+N_BOOT = 200
+
+
+@pytest.fixture
+def replicates(results, tmp_path, monkeypatch):
+    """Every completed "fails" run again, scored with saved bootstrap replicates: its metric
+    plus noise that all runs share (the same test-set resamples), as advent.run saves them."""
+    directory = tmp_path / "results" / "bootstrap"
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(report, "BOOTSTRAP_DIR", directory)
+    shared = np.random.default_rng(0).normal(0, 0.02, N_BOOT)
+    close = run_row("fails", "lightgbm", 10_000, 0, 0.44, metric_main_ci_low=0.40)
+    close |= {"metric_main_ci_high": 0.48}  # overlaps TabPFN-4's CI [0.43, 0.47] at 10k
+    rows = [row for row in synthetic_runs() if row["task"] == "fails" and row["status"] == "ok"]
+    rows = [close if row["run_id"] == close["run_id"] else row for row in rows]
+    for i, row in enumerate(rows):
+        ledger.append_run(row | {"eval_hash": "e1"})
+        own = np.random.default_rng(i + 1).normal(0, 0.001, N_BOOT)
+        np.save(directory / f"{row['run_id']}.npy", (row["metric_main"] + shared + own))
+    return ledger.load_runs()
+
+
+def test_bold_follows_the_paired_difference_where_replicates_exist(replicates):
+    table = report.summary_table(replicates, "drives", "fails").splitlines()
+    # the per-run CIs overlap at 10k, but on the same resamples TabPFN-4 is ahead every time
+    assert "| TabPFN-4 | **0.340 ± 0.010** | **0.450 [0.430, 0.470]** |" in table
+    assert "| LightGBM | 0.310 ± 0.010 | 0.440 [0.400, 0.480] |" in table
+    assert "the paired bootstrap of the difference excludes zero" in table[0]
+
+
+def test_paired_table_compares_on_the_shared_resamples(replicates):
+    text = report.paired_table(replicates, "drives", "fails")
+    lines = text.splitlines()
+    assert "**Paired comparisons**" in lines[0]
+    rows = {line.split(" | ")[0].lstrip("| "): line for line in lines if line.startswith("| ")}
+    assert rows["TabPFN-4 vs LightGBM at 10k"].endswith("| first |")
+    assert "| +0.01 |" in rows["TabPFN-4 vs LightGBM at 10k"]
+    assert rows["TabPFN-4 vs LightGBM at 1k"].endswith("| first |")
+    assert rows["TabPFN-4: 10k vs 1k rows"].endswith("| first |")
+    control = "TabPFN-4: all positives + random negatives at 1k vs uniform random at 1k"
+    assert control in rows
+    unscored = replicates.assign(eval_hash=np.nan)  # rows written before replicates were saved
+    assert report.paired_table(unscored, "drives", "fails") == ""
+
+
+def test_secondary_metrics_memory_and_data_checks(results):
+    extra = [
+        run_row("delay", "lightgbm", 1_000, 0, 40.0, mae=12.5, r2=0.08, mem_start_gb=4.0)
+        | {"mem_peak_gb": 5.5, "test_sha256": "ab" * 32, **seconds(3.0)},
+        run_row("delay", "prior", 1_000, 0, 50.0, mae=20.0, r2=0.0, test_sha256="ab" * 32),
+    ]
+    for row in extra:
+        ledger.append_run(row)  # later attempts of the same runs
+    runs = ledger.load_runs()
+
+    secondary = report.secondary_table(runs, "drives", "delay").splitlines()
+    assert "| Model | Training rows | MAE, minutes | R² |" in secondary
+    assert "| LightGBM | 1k | 12.5 | 0.08 |" in secondary  # seed 1 has no MAE: mean of seed 0
+    assert report.secondary_table(runs, "drives", "unknown") == ""
+
+    cost = report.summary_table(runs, "drives", "delay")
+    assert "| LightGBM | 3 s · +1.5 GB · n=2 |" in cost.splitlines()  # what the run added
+    setup = report.setup_section(runs)
+    assert "### Data checks" in setup
+    assert (
+        f"- drives: leakage checks: not prepared on this machine; test set sha256 `{'ab' * 6}`"
+        in (setup)
+    )
+    assert "(it serves the Plus variants: TabPFN-4-Plus)" in setup
+
+
+def test_the_readme_block_embeds_the_positives_figure_and_names_the_plus_models(results, readme):
+    for name in ("learning_curve", "positives_in_context"):
+        path = plots.figure_path("drives", "fails", name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"png")
+    report.write_report(readme)
+    block = readme.read_text().split(START)[1].split(END)[0]
+    assert "(results/figures/drives/fails/learning_curve.png)" in block
+    assert "(results/figures/drives/fails/positives_in_context.png)" in block
+    assert "which serves their Plus variants" in block

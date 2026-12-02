@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from advent import cli, ledger, plots, report, run
+from advent import cli, ledger, models_tabpfn, plots, report, run
 from advent.data import dataset_dir, load_meta, synthetic
 from advent.schema import README
 
@@ -149,7 +149,7 @@ def test_unprepared_dataset_is_a_one_line_error(
     err = capsys.readouterr().err
     assert err == (
         "advent: error: Dataset 'never_prepared' is not prepared yet. "
-        f"Run: advent data --config {path}\n"
+        f"Run: uv run advent data --config {path}\n"
     )
 
 
@@ -215,6 +215,35 @@ def test_budget_prints_spent_and_remaining(
     assert "  tabpfn4                350,000\n  total                  350,000\n" in out
     assert "tabpfn35" not in out and "lightgbm" not in out
     assert f"{synthetic_config}: budget 2,000,000, remaining 1,650,000" in out
+
+
+def test_budget_lists_unmeasured_attempts_and_the_accounts_own_usage(
+    synthetic_config: Path,
+    results_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stamp = "2026-12-02T10:00:00.000+00:00"
+    rows = [
+        {"model": "tabpfn4", "status": "ok", "est_tokens": 300_000, "actual_tokens": 250_000},
+        {"model": "tabpfn4", "status": "started", "est_tokens": 2_400_000},  # killed
+    ]
+    for i, row in enumerate(rows):
+        ledger.append_run({"run_id": f"r{i}", "timestamp_utc": stamp, **row})
+    usage = {"monthly_tokens_used": 2_650_000, "monthly_token_limit": 40_000_000}
+    monkeypatch.setattr(models_tabpfn, "account_usage", lambda: usage)
+    monkeypatch.setenv("PRIOR_LABS_API_KEY", "fake-key-for-tests")  # a free read, faked here
+    assert cli.main(["budget"]) == 0
+    out = capsys.readouterr().out
+    assert "  total                2,650,000\n" in out
+    assert "Counted at their estimate, without a measurement (2,400,000 tokens;" in out
+    assert f"  r1  started  2,400,000  ({stamp})" in out
+    assert "Account usage this month (Prior Labs): 2,650,000 of 40,000,000 tokens" in out
+
+    monkeypatch.delenv("PRIOR_LABS_API_KEY")  # without a key the account is never asked
+    monkeypatch.setattr(models_tabpfn, "account_usage", lambda: pytest.fail("asked"))
+    assert cli.main(["budget"]) == 0
+    assert "Account usage" not in capsys.readouterr().out
 
 
 def test_runtime_errors_exit_1_without_traceback(

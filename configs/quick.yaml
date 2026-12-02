@@ -12,6 +12,8 @@ dataset:
   test_rows: 20000             # ~300 cancelled flights in the test set at December's ~1.5 %
   max_train_pool_rows: 300000  # of ~571k November flights; keeps preparation to seconds
   sample_seed: 0
+  # The same nowcast framing as flights.yaml: predicted 2 h before scheduled departure.
+  nowcast: {lead_minutes: 120, window_minutes: 180}
 
 tasks:
   - {name: arr_delay, type: regression, target: arr_delay_min}
@@ -28,5 +30,5 @@ experiment:
     tabpfn4: {max_n: 100000, max_seeds: 1}
 
 budget:
-  max_tokens_per_run: null
-  max_tokens_total: 38000000   # the same overall cap as flights.yaml
+  max_tokens_per_run: 2_600_000  # the same caps as flights.yaml
+  max_tokens_total: 38000000

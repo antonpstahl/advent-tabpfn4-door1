@@ -27,8 +27,17 @@ DATA_DIR = Path(os.environ.get("ADVENT_DATA_DIR", ROOT / "data"))
 RAW_DIR = DATA_DIR / "raw"  # RAW_DIR/<source>/...: downloads, never modified afterwards
 PROCESSED_DIR = DATA_DIR / "processed"  # PROCESSED_DIR/<dataset name>/...
 RESULTS_DIR = Path(os.environ.get("ADVENT_RESULTS_DIR", ROOT / "results"))
-RUNS_CSV = RESULTS_DIR / "runs.csv"  # one row per run, columns = RUN_COLUMNS
-PREDICTIONS_DIR = RESULTS_DIR / "predictions"  # <run_id>.parquet with PRED_COLUMNS
+RUNS_CSV = RESULTS_DIR / "runs.csv"  # one row per attempt (advent.ledger), columns = RUN_COLUMNS
+# <run_id>.parquet with PRED_COLUMNS; its schema metadata (PRED_STAMP) names the attempt
+PREDICTIONS_DIR = RESULTS_DIR / "predictions"
+# <run_id>.npy: the bootstrap replicates of a run's main metric (float32, n_boot values). All runs
+# of a task share the resamples, so the replicates of two runs give paired comparisons.
+BOOTSTRAP_DIR = RESULTS_DIR / "bootstrap"
+# <run_id>.json while an API run predicts: which attempt it is, when its request went out and,
+# once the server has accepted the prediction, the client's record of it (tabpfn-client
+# save_model), so that a later call can fetch a paid prediction without paying again. Removed
+# once the predictions are saved, or once the server has reported the prediction failed or gone.
+PENDING_DIR = RESULTS_DIR / "pending"
 FIGURES_DIR = RESULTS_DIR / "figures"  # FIGURES_DIR/<dataset>/<task>/<figure>.{png,svg}
 SUMMARY_MD = RESULTS_DIR / "summary.md"
 README = ROOT / "README.md"
@@ -61,6 +70,9 @@ CATEGORIES_FILE = "categories.json"
 ROW_ID = "row_id"
 TEST_WEIGHT = "test_weight"
 PRED_COLUMNS = (ROW_ID, "y_true", "y_pred", "weight")
+# Key of the parquet schema metadata of a predictions file: JSON with the run_id, timestamp_utc
+# and run_hash of the attempt that wrote it, and its measured fields (fit/predict seconds, ...).
+PRED_STAMP = b"advent.attempt"
 
 TASK_TYPES = ("classification", "regression")
 MAIN_METRIC = {"classification": "pr_auc", "regression": "rmse"}
@@ -153,13 +165,15 @@ class RunSpec:
     strategy: str
     n_train: int
     seed: int
+    # Size "full" (the whole task pool): the run_id says "nfull", not the resolved row count, so
+    # that a re-prepared pool of another size is the same run (stale, never billed again
+    # silently) instead of a new one. n_train still holds the resolved count.
+    full: bool = False
 
     @property
     def run_id(self) -> str:
-        return (
-            f"{self.dataset}__{self.task}__{self.model}__{self.strategy}"
-            f"__n{self.n_train}__s{self.seed}"
-        )
+        size = "full" if self.full else self.n_train
+        return f"{self.dataset}__{self.task}__{self.model}__{self.strategy}__n{size}__s{self.seed}"
 
 
 # ok/error: an attempt that finished or failed. skipped: never attempted (budget, no API key).
@@ -185,10 +199,13 @@ RUN_COLUMNS = [
     "seed",
     "data_version",  # DatasetMeta.version() of the prepared data the run used
     "run_hash",  # fingerprint of what decides the outcome besides run_id (advent.run.run_hash)
+    "eval_hash",  # fingerprint of how it was scored: bootstrap settings (advent.run.eval_hash)
     # data actually used
     "n_test",
+    "test_sha256",  # sha256 of the prepared test.parquet the run was scored on
     "n_features",
     "n_pos_train",
+    "n_pos_groups",  # distinct groups (group_col, else cluster_col) with a positive sample row
     "train_prevalence",
     "pool_prevalence",
     # quality
@@ -208,8 +225,14 @@ RUN_COLUMNS = [
     "fit_seconds",
     "predict_seconds",
     "total_seconds",
-    "peak_rss_gb",
+    "peak_rss_gb",  # peak resident set size of the whole process during fit + predict
     "peak_vram_gb",
+    # Memory (advent.hardware.PeakMemory: physical footprint on macOS, which counts compressed
+    # pages, else RSS) at the start of fit and at its peak during fit + predict; their
+    # difference is what the run itself added (a lower bound: memory that earlier runs of the
+    # process freed can be reused unseen). For API runs: the client side only.
+    "mem_start_gb",
+    "mem_peak_gb",
     "est_tokens",
     "actual_tokens",
     "cost_eur",
@@ -220,7 +243,9 @@ RUN_COLUMNS = [
     "hardware_os",
     "python_version",
     "package_versions",  # JSON object: distribution -> version
-    "model_info",  # JSON object: the parameters the model actually used
+    # JSON object: the parameters the model actually used; API runs add the server's timings and
+    # the ids of the fit and of the prediction (advent.models_tabpfn.TabPFNAPIModel.info)
+    "model_info",
     # outcome
     "status",
     "error",

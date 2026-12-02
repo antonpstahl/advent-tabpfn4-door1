@@ -5,7 +5,9 @@ advent run    --config C [--tasks a,b] [--models m1,m2] [--sizes 10000,100000,fu
               [--strategies s1,s2] [--dry-run] [--force] [--max-tokens N]
 advent plots  [--config C ...]        default: every dataset/task in results/runs.csv
 advent report [--readme PATH | --no-readme]   results/summary.md + README results block
-advent budget [--config C ...]        tokens spent (ledger from runs.csv) and remaining
+advent budget [--config C ...]        tokens spent (ledger from runs.csv) and remaining, the
+                                      attempts counted at their estimate, and the account's
+                                      own usage when an API key is set (a free read)
 
 Loads .env (python-dotenv) on start, so PRIOR_LABS_API_KEY can live there; variables that are
 already set in the environment win. Exit codes: 0 ok, 1 runtime error (one-line message),
@@ -76,7 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--force",
         action="store_true",
-        help="run again what already finished; API models only if --models names them",
+        help="run again what already finished; API models only if --models names them "
+        "(that buys every selected API run again: check with --dry-run first)",
     )
     run.add_argument(
         "--max-tokens",
@@ -184,8 +187,9 @@ def _report(args: argparse.Namespace) -> int:
 
 
 def _budget(args: argparse.Namespace) -> int:
-    from .budget import spent_tokens
+    from .budget import spent_tokens, unmeasured
     from .ledger import load_runs
+    from .models_tabpfn import account_usage, api_token
 
     runs = load_runs()
     spent = spent_tokens(runs)
@@ -195,13 +199,39 @@ def _budget(args: argparse.Namespace) -> int:
         if tokens:
             print(f"  {model:<16}{tokens:>14,}")
     print(f"  {'total':<16}{spent:>14,}")
+    open_attempts = unmeasured(runs)
+    if len(open_attempts):
+        total = int(_numeric_sum(open_attempts["est_tokens"]))
+        print(
+            f"Counted at their estimate, without a measurement ({total:,} tokens; an attempt "
+            "that ended before its predict request was never billed):"
+        )
+        for row in open_attempts.itertuples():
+            print(f"  {row.run_id}  {row.status}  {int(row.est_tokens):,}  ({row.timestamp_utc})")
     for path in args.config:
         limit = load_config(path)["budget"].get("max_tokens_total")
         if limit is None:
             print(f"{path}: no budget.max_tokens_total")
         else:
             print(f"{path}: budget {limit:,}, remaining {limit - spent:,}")
+    if api_token() is not None:  # a free read of the account's own counters
+        try:
+            usage = account_usage()
+        except Exception as err:
+            print(f"Account usage: could not be read ({err})")
+        else:
+            used, limit = usage.get("monthly_tokens_used"), usage.get("monthly_token_limit")
+            if used is not None:
+                cap = f" of {limit:,}" if limit is not None else ""
+                print(f"Account usage this month (Prior Labs): {used:,}{cap} tokens")
     return 0
+
+
+def _numeric_sum(values: object) -> float:
+    """Sum of a column that may hold missing values."""
+    import pandas as pd
+
+    return float(pd.to_numeric(values, errors="coerce").fillna(0).sum())
 
 
 # ---------------------------------------------------------------------------------------------

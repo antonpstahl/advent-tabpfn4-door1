@@ -12,6 +12,8 @@ bootstrap_ci(task_type, metric, y_true, y_pred, sample_weight=None, groups=None,
     Percentile interval. With `groups`, whole groups are resampled (cluster bootstrap): group
     multiplicities become row weights, so rows are never duplicated and 1e5-1e6 test rows stay
     fast.
+bootstrap_interval(... same arguments ...) -> tuple[float, float, np.ndarray]
+    bootstrap_ci's interval and the n_boot replicates behind it.
 bootstrap_samples(task_type, metric, y_true, preds, sample_weight=None, groups=None,
                   n_boot=1000, seed=0) -> np.ndarray (len(preds), n_boot)
     The metric of several prediction vectors on the same resamples (NaN where undefined), for
@@ -64,16 +66,34 @@ def bootstrap_ci(
     k times gets k times its sample weight. Resamples in which the metric is undefined (one
     class only) are left out; (nan, nan) if that is all of them.
     """
+    low, high, _ = bootstrap_interval(
+        task_type, metric, y_true, y_pred, sample_weight, groups, n_boot, alpha, seed
+    )
+    return low, high
+
+
+def bootstrap_interval(
+    task_type: str,
+    metric: str,
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    sample_weight: np.ndarray | None = None,
+    groups: np.ndarray | None = None,
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> tuple[float, float, np.ndarray]:
+    """bootstrap_ci's (low, high) and the n_boot replicates it came from (NaN: undefined)."""
     if not 0 < alpha < 1:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
-    (stats,) = bootstrap_samples(
+    (samples,) = bootstrap_samples(
         task_type, metric, y_true, [y_pred], sample_weight, groups, n_boot, seed
     )
-    stats = stats[~np.isnan(stats)]
+    stats = samples[~np.isnan(samples)]
     if stats.size == 0:
-        return float("nan"), float("nan")
+        return float("nan"), float("nan"), samples
     low, high = np.quantile(stats, [alpha / 2, 1 - alpha / 2])
-    return float(low), float(high)
+    return float(low), float(high), samples
 
 
 def bootstrap_samples(
