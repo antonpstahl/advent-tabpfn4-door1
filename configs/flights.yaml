@@ -44,7 +44,11 @@ experiment:
     1000000: 2
     3000000: 1
     full: 1
-  strategies: [uniform]
+  # Control for research question 2 on the cancellation task: all 140,364 cancelled flights of
+  # the pool plus random others in 300k rows (case_control applies to classification only).
+  strategies: [uniform, case_control]
+  strategy_sizes:
+    case_control: [300000]
   models:
     prior: {}       # training mean / prevalence: the floor every model must beat
     lightgbm: {}    # strong, honest baseline on every size including full
@@ -52,14 +56,15 @@ experiment:
     # (advent.models._search_space), ranked on a holdout of whole flight days, then refit on the
     # whole sample: 13 fits per run. On every size, so that TabPFN-4 meets a tuned baseline at
     # 3M and 10M too (on Backblaze the default at 10M scored below the tuned model at 1M).
-    lightgbm_tuned: {}
+    lightgbm_tuned: {strategies: [uniform]}
     # Second baseline family, strong on high-cardinality categories (5,600 routes): the same
     # seeds as TabPFN-4 up to 1M, so both models meet on identical samples. Not beyond 1M,
     # where a CPU fit takes hours (depth 8, up to 3,000 rounds).
     catboost:
       sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1}
-    # Metered API runs, one paid run per seed. Seeds as budgeted in PLAN 4a: 3 up to 100k, 2 at
-    # 300k, 1 above; about 8.4M tokens per task by its cost table.
+      strategies: [uniform]
+    # Metered API runs, one paid run per seed: 3 up to 100k, 2 at 300k, 1 above (~8.4M tokens per
+    # task by the 2026-12-02 quotes), plus the case_control control at 300k (2 seeds, ~0.65M).
     tabpfn4:
       max_n: 10000000
       sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1, 3000000: 1, full: 1}
@@ -67,11 +72,13 @@ experiment:
     tabpfn35:
       max_n: 1000000
       sizes: {10000: 1, 100000: 1, 1000000: 1}
+      strategies: [uniform]
 
 budget:
   # Just above the largest fresh quote (2,406,881 on 2026-12-01): a price change or a typo that
   # makes a run dearer is refused before it is bought (budget is not part of run_hash).
   max_tokens_per_run: 2_600_000
-  # Overall API cap below the 40M allowance. The API runs of this config and backblaze.yaml
-  # need ~33M by PLAN 4a's cost table (~21.8M here), leaving ~5M for retries and `make quick`.
-  max_tokens_total: 38000000
+  # Overall API cap below the 40M monthly allowance, shared with backblaze.yaml (counted over
+  # results/runs.csv). The planned API runs of both configs need ~38.5M by the 2026-12-02
+  # quotes (~22.5M here); the account's own remaining tokens are checked before every run too.
+  max_tokens_total: 39_500_000

@@ -98,8 +98,10 @@ experiment:
     tabpfn4:
       max_n: 10000000
       sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1, 3000000: 1, 10000000: 1}
-      strategies: [uniform, case_control]
-      strategy_sizes: {case_control: [100000]}
+      # case_control at 10M keeps the 100k control's positives and adds 9.9M negatives (research
+      # questions 2 and 5); spread at 10M takes as many drives as possible (question 5).
+      strategies: [uniform, case_control, spread]
+      strategy_sizes: {case_control: [100000, 10000000], spread: [10000000]}
     # PLAN 4a: 10k, 100k and 1M, one seed each (~2.5M tokens).
     tabpfn35:
       max_n: 1000000
@@ -109,4 +111,4 @@ experiment:
 budget:
   # Just above the largest fresh quote (2,406,881 on 2026-12-01): see flights.yaml.
   max_tokens_per_run: 2_600_000
-  max_tokens_total: 38000000   # shared with flights.yaml: ~33M planned in total (PLAN 4a)
+  max_tokens_total: 39_500_000   # shared with flights.yaml: ~38.5M planned in total
