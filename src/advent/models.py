@@ -171,7 +171,7 @@ class LightGBMModel(BaseModel):
 
 
 class TunedLightGBMModel(LightGBMModel):
-    """LightGBM after a random search with a budget fixed in advance (PLAN.md 9.1, baselines).
+    """LightGBM after a random search with a budget fixed in advance.
 
     Candidate 0 is the lightgbm defaults, the other n_trials - 1 are drawn from _search_space.
     Each trains on about 80% of the sample with early stopping on the remaining 20% of the rows,

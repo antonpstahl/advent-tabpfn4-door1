@@ -35,7 +35,7 @@ error_by_rarity(runs, dataset, task, bucket_col, run_ids=None)
 make_all(runs=None) -> list[Path]          every applicable figure for every dataset/task;
                                            runs=None reads runs.csv (advent.ledger.load_runs);
                                            calibration compares TabPFN-4 at 100k with its
-                                           largest run (PLAN 6.6); prints which runs had no
+                                           largest run; prints which runs had no
                                            saved predictions for the figures that need them
 
 Shared with advent.report: reported, completed, task_info, timed, summarize, clear_best,
@@ -1428,7 +1428,7 @@ def error_by_rarity(
 
 
 def calibration_runs(runs: pd.DataFrame, dataset: str, task: str) -> list[str] | None:
-    """PLAN 6.6: TabPFN-4 (lowest seed) at 100k rows (else its smallest size) and at its
+    """TabPFN-4 (lowest seed) at 100k rows (else its smallest size) and at its
     largest size, if both saved their predictions; None otherwise (calibration's default)."""
     pool = _uniform_models(completed(runs, dataset, task))
     hero = pool[pool["model"] == HERO]

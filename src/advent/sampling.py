@@ -15,7 +15,7 @@ Strategies
     recent        needs time: the n most recent rows (ties broken randomly by seed).
     spread        needs groups: as many distinct groups as possible (one random row per group
                   first, then a second row per group, and so on). Months play no part, so this
-                  is not "one sample per drive and month" (PLAN question 5 (d)): the 23.6M-row
+                  is not "one sample per drive and month": the 23.6M-row
                   Backblaze pool has only 850,330 (drive, month) pairs, too few for 1M or 10M
                   rows. Shifts the class prior when group size and outcome are related: on
                   Backblaze failing drives leave the data and have few rows, so they come first

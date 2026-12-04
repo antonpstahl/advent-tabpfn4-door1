@@ -44,8 +44,9 @@ experiment:
     1000000: 2
     3000000: 1
     full: 1
-  # Control for research question 2 on the cancellation task: all 140,364 cancelled flights of
-  # the pool plus random others in 300k rows (case_control applies to classification only).
+  # Control on the cancellation task (do the positives or the rows matter?): all 140,364
+  # cancelled flights of the pool plus random others in 300k rows (case_control applies to
+  # classification only).
   strategies: [uniform, case_control]
   strategy_sizes:
     case_control: [300000]
@@ -68,7 +69,7 @@ experiment:
     tabpfn4:
       max_n: 10000000
       sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1, 3000000: 1, full: 1}
-    # PLAN 4a: 10k, 100k and 1M (TabPFN-3.5's ~1M-row limit), one seed each; ~2.5M per task.
+    # 10k, 100k and 1M (TabPFN-3.5's ~1M-row limit), one seed each; ~2.5M per task.
     tabpfn35:
       max_n: 1000000
       sizes: {10000: 1, 100000: 1, 1000000: 1}

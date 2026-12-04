@@ -68,7 +68,7 @@ experiment:
     1000000: 2
     3000000: 1
     10000000: 1
-  # PLAN research question 5: which 10M of the ~23M pool rows to use.
+  # The pool holds ~23M rows, more than TabPFN-4's 10M context: which 10M rows to use?
   strategies: [uniform, case_control, recent, spread]
   strategy_sizes:
     case_control: [100000, 1000000, 10000000]  # also the "all positives in 100k" control
@@ -86,23 +86,20 @@ experiment:
     catboost:
       sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1}
       strategies: [uniform]
-    # Metered: seeds as budgeted in PLAN 4a (3 up to 100k, 2 at 300k, 1 above), plus the control
-    # experiment "all positives in 100k" (PLAN 2, question 2) with the same 3 seeds: ~8.6M
-    # tokens. The other strategies are compared with LightGBM first, for free; the winner then
-    # gets one TabPFN-4 run (PLAN 4a, option a). Research question 5 asks which 10M rows to
-    # take, and quotes are flat from 1M up (2,406,881 at 1M, 3M and 10M), so that run belongs
-    # at 10M, paired with the uniform 10M run: add the winner to strategies and its size to
-    # strategy_sizes, e.g. spread: [10000000] (~2.4M tokens; no run_hash changes). Note that the
-    # case_control control holds all 26,259 positive rows of the pool (1,440 drives), 2.4x
-    # those of a uniform 10M sample (~11,100 rows from ~1,360 drives).
+    # Metered: 3 seeds up to 100k, 2 at 300k, 1 above, plus the control experiment "all
+    # positives in 100k" with the same 3 seeds: ~8.6M tokens. The other strategies were compared
+    # with LightGBM first, for free, and the winner (spread) got one TabPFN-4 run. Quotes are
+    # flat from 1M up (2,406,881 at 1M, 3M and 10M), so that run is at 10M, paired with the
+    # uniform 10M run. The case_control control holds all 26,259 positive rows of the pool
+    # (1,440 drives), 2.4x those of a uniform 10M sample (~11,100 rows from ~1,360 drives).
     tabpfn4:
       max_n: 10000000
       sizes: {10000: 3, 30000: 3, 100000: 3, 300000: 2, 1000000: 1, 3000000: 1, 10000000: 1}
-      # case_control at 10M keeps the 100k control's positives and adds 9.9M negatives (research
-      # questions 2 and 5); spread at 10M takes as many drives as possible (question 5).
+      # case_control at 10M keeps the 100k control's positives and adds 9.9M negatives; spread
+      # at 10M takes as many drives as possible.
       strategies: [uniform, case_control, spread]
       strategy_sizes: {case_control: [100000, 10000000], spread: [10000000]}
-    # PLAN 4a: 10k, 100k and 1M, one seed each (~2.5M tokens).
+    # 10k, 100k and 1M (TabPFN-3.5's ~1M-row limit), one seed each (~2.5M tokens).
     tabpfn35:
       max_n: 1000000
       sizes: {10000: 1, 100000: 1, 1000000: 1}

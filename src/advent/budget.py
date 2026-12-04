@@ -2,13 +2,13 @@
 
 Estimates are the server's own quotes (tabpfn_client.estimate_cost: free, sends only row and
 column counts, uses no tokens), so they follow whatever pricing is live. Observed on
-2026-12-01 (PLAN.md, Token-Budget): cost grows superlinearly with training rows up to 1M and
+2026-12-01: cost grows superlinearly with training rows up to 1M and
 stays flat above, is linear in n_estimators, and grows only weakly with test rows and columns;
 the minimum is 12,000 tokens per TabPFN-4 request and 10,000 per TabPFN-3.5 request.
 
 Large test sets are split into several requests the way tabpfn-client does (row, row-pair and
 cell limits per request) and every request is quoted. Quotes are never cached: prices can change
-at any time (PLAN.md 4a), so every run gets a fresh one.
+at any time, so every run gets a fresh one.
 
 estimate_tokens returns 0 for local models and None for metered models when there is no key or
 no quote can be obtained; check_budget refuses those runs, so the runner skips them instead of
