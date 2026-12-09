@@ -469,6 +469,24 @@ def _wrapped_text(fig: Figure, x: float, y: float, text: str, **style) -> Text:
         chars = min(chars - 1, int(chars * max_width / width))
 
 
+def _fit_ylabel(fig: Figure, ax: Axes, text: str) -> None:
+    """The y-axis label, wrapped at word boundaries until it is no taller than its panel.
+
+    Runs the layout first, so the panel height is the final one; a label taller than its panel
+    would run over the title and the note.
+    """
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    height = ax.get_window_extent(renderer).height
+    chars = len(text)
+    while True:
+        ax.set_ylabel(_fill(text, chars))
+        extent = ax.yaxis.label.get_window_extent(renderer).height
+        if extent <= height or chars <= 12:
+            return
+        chars = min(chars - 1, int(chars * height / extent))
+
+
 def _fill(text: str, width: int) -> str:
     """Wrap at spaces only, so names such as PR-AUC and TabPFN-4 never break at the hyphen."""
     return textwrap.fill(text, width, break_on_hyphens=False)
@@ -1401,13 +1419,15 @@ def error_by_rarity(
                     capsize=0,
                     zorder=3,
                 )
-            ax.set_title(f"{label}: {' → '.join(human_count(n) for n in sizes)} rows")
+            # model and sizes on two lines: one would be wider than a third of the figure
+            ax.set_title(f"{label}\n{' → '.join(human_count(n) for n in sizes)} rows")
             ax.set_xlabel(metric_label(metric, target))
             ax.grid(axis="y", visible=False)
         axes[0].set_yticks(y, labels)
         axes[0].set_ylim(len(labels) - 0.5, -0.5)
         what = RARITY_LABELS.get(bucket_col, bucket_col)
-        axes[0].set_ylabel(f"{what} (quantile buckets, rarest on top)")
+        ylabel = f"{what} (quantile buckets, rarest on top)"
+        axes[0].set_ylabel(ylabel)
         handles = []
         if any(len(results[m]) > 1 for m in models):
             ring = {"linestyle": "none", "marker": "o", "markersize": 7}
@@ -1424,6 +1444,7 @@ def error_by_rarity(
                 Line2D([], [], markerfacecolor=INK_2, label="largest training sample", **ring),
             ]
         _finish(fig, title, _context(sel, dataset, task), handles, note)
+        _fit_ylabel(fig, axes[0], ylabel)
         return _save(fig, dataset, task, "error_by_rarity")
 
 

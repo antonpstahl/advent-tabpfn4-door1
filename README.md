@@ -47,7 +47,8 @@ steady gain that gradient boosting did not get.
   exactly the server's quotes.
 
 The expectations were written down before the runs, with the reasons, in
-[results/expectations.md](results/expectations.md).
+[results/expectations.md](results/expectations.md), and each has its outcome next to it: of the
+ten that were tested, seven were met, one in part and two not.
 
 ## Reproduce
 

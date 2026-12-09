@@ -211,7 +211,8 @@ def test_selected_runs_are_drawn(results):
     assert "TabPFN-4" not in svg_text(path)
     delay = ok[(ok["task"] == "delay") & (ok["model"] == "tabpfn4")]
     path = plots.error_by_rarity(results, "flights", "delay", "route_freq", list(delay["run_id"]))
-    assert "TabPFN-4: 1k → 10k rows" in svg_text(path)
+    assert "<!-- TabPFN-4 -->" in svg_text(path)  # the panel title, model and sizes on two lines
+    assert "<!-- 1k → 10k rows -->" in svg_text(path)
     assert "LightGBM" not in svg_text(path)
 
 
@@ -429,6 +430,18 @@ def test_calibration_compares_tabpfn4_at_two_sizes_and_names_no_winner(results):
 def test_error_by_rarity_says_what_its_buckets_count(results):
     text = text_of(plots.error_by_rarity(results, "flights", "delay", "route_freq"))
     assert "flights on the route in the training pool" in text
+
+
+def test_a_long_y_label_wraps_to_its_panel_height():
+    fig, (ax,) = plots._figure(3.0)
+    text = "flights on the route in the training pool (quantile buckets, rarest on top)"
+    plots._fit_ylabel(fig, ax, text)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    assert "\n" in ax.get_ylabel()
+    assert ax.get_ylabel().split() == text.split()
+    label = ax.yaxis.label.get_window_extent(renderer)
+    assert label.height <= ax.get_window_extent(renderer).height
 
 
 def test_positives_in_context_counts_the_groups_behind_the_rows(results):
