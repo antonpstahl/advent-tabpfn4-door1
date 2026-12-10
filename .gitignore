@@ -34,7 +34,3 @@ build/
 
 # Outputs of the pipeline checks `make smoke` and `make quick`
 /results/checks/
-
-# Screen recordings for the video stay out of the repository (large binaries)
-/video/*.mov
-/video/*.mp4

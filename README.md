@@ -5,7 +5,9 @@ about to be cancelled), a 100k-row sample holds only a few examples of it. TabPF
 10 million rows in a single context. What does that buy compared with smaller samples,
 TabPFN-3.5 and gradient boosting, and what does it cost in time and tokens?
 
-<!-- Video: add the link here once it is uploaded -->
+<!-- VIDEO: replace this comment with the line below, with the link filled in
+**Video (3 min):** https://...
+-->
 
 **Short answer.** TabPFN-4 was the best model, or tied with the best, on all three tasks and at
 every training size. Its lead was largest with little data. Beyond a few hundred thousand rows,
